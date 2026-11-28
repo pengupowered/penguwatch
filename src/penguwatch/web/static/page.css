@@ -126,7 +126,7 @@ button.chip.st:hover { border-color: color-mix(in srgb, var(--st) 55%, transpare
   .tb-actions .btn .lbl { display: none; }
   .tb-actions .btn { width: 36px; height: 36px; padding: 0; }
 
-  /* Bottom bar: the tabs marked "bar" (panel.json) and More; icon above the label */
+  /* Bottom bar: the tabs of display.phone_tabs (data-bar="<place>", 1 to 4) and More; icon above the label */
   .tabs {
     position: fixed; left: 0; right: 0; bottom: 0; z-index: var(--z-sticky); max-width: none; margin: 0; overflow: visible;
     display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 0;
@@ -135,6 +135,9 @@ button.chip.st:hover { border-color: color-mix(in srgb, var(--st) 55%, transpare
   }
   .tabs-inner { display: contents; }
   .nav-btn:not([data-bar]) { display: none; }
+  /* the setting's order, not the tab strip's (the markup stays in tab order) */
+  .nav-btn[data-bar="1"] { order: 1; } .nav-btn[data-bar="2"] { order: 2; } .nav-btn[data-bar="3"] { order: 3; }
+  .nav-btn[data-bar="4"] { order: 4; } .nav-more { order: 5; }
   .nav-btn, .nav-more {
     display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px; min-height: 48px; height: auto;
     padding: 4px 0; border: 0; background: none; border-radius: var(--r-sm); color: var(--ink-3); cursor: pointer;

@@ -35,16 +35,22 @@ def test_pick_search_match_prefers_the_requested_year():
     assert library.pick_search_match([], 2021) is None
 
 
-def test_anime_without_imdb_falls_back_to_mal_then_simkl():
+def merged_ratings(r, media_type, typed=None):
+    """(imdb_rating, simkl_rating, imdb_votes, imdb_rating_source) a title added with these SIMKL ratings stores."""
+    m = library.merge_details(req(imdb_rating=typed), ratings(r, media_type), media_type)
+    return m.imdb_rating, m.simkl_rating, m.imdb_votes, m.imdb_rating_source
+
+
+def test_anime_without_imdb_falls_back_to_mal():
+    """The full table of cases is tests/test_ratings_columns.py."""
     r = {"mal": {"rating": 8.1}, "simkl": {"rating": 7.5}}
-    assert library.extract_ratings(ratings(r, MediaType.ANIME), MediaType.ANIME, None) == (8.1, 7.5, None)
-    assert library.extract_ratings(ratings({"simkl": {"rating": 7.5}}, MediaType.ANIME), MediaType.ANIME, None) == (
-        7.5, 7.5, None)
-    # shows never borrow MAL/SIMKL for the IMDb field
-    assert library.extract_ratings(ratings(r, MediaType.SHOW), MediaType.SHOW, None) == (None, 7.5, None)
-    assert library.extract_ratings(ratings({"imdb": {"rating": 6.0, "votes": 10}}, MediaType.ANIME), MediaType.ANIME,
-                                   None) == (6.0, None, 10)
-    assert library.extract_ratings(ratings("garbage", MediaType.SHOW), MediaType.SHOW, 5.0) == (5.0, None, None)
+    assert merged_ratings(r, MediaType.ANIME) == (8.1, 7.5, None, "mal")
+    # SIMKL's own score does not start a stand-in (enrichment only follows one that a library entry named)
+    assert merged_ratings({"simkl": {"rating": 7.5}}, MediaType.ANIME) == (None, 7.5, None, None)
+    # shows never borrow MAL/SIMKL for the IMDb field (SIMKL's details give MAL only for an anime)
+    assert merged_ratings(r, MediaType.SHOW) == (None, 7.5, None, None)
+    assert merged_ratings({"imdb": {"rating": 6.0, "votes": 10}}, MediaType.ANIME) == (6.0, None, 10, "imdb")
+    assert merged_ratings("garbage", MediaType.SHOW, typed=5.0) == (5.0, None, None, None)
 
 
 def test_merge_prefers_catalogue_values_and_unions_genres():

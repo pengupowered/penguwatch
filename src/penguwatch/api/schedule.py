@@ -20,7 +20,7 @@ router = APIRouter(tags=["Calendar"])
 
 
 @router.get("/calendar/upcoming", summary="Upcoming episodes")
-async def get_upcoming_calendar(days_ahead: int = Query(30), repo: DatabaseRepository = Depends(get_repo),
+async def get_upcoming_calendar(days_ahead: int = Query(30, ge=0, le=100000), repo: DatabaseRepository = Depends(get_repo),
                                 drivers: ActiveDrivers = Depends(get_drivers)):
     """Upcoming episodes of library titles; empty when no schedule driver is set (drivers.schedule: [])."""
     if not drivers.schedules:
@@ -39,7 +39,7 @@ def feed_title(title: str, en_title: Optional[str]) -> str:
 
 @router.get("/calendar.ics", summary="Calendar feed (iCal)")
 async def calendar_ics(
-    days_ahead: int = Query(60),
+    days_ahead: int = Query(60, ge=0, le=100000),
     repo: DatabaseRepository = Depends(get_repo),
     optimizer: SubscriptionOptimizer = Depends(get_optimizer),
     drivers: ActiveDrivers = Depends(get_drivers),
@@ -62,8 +62,13 @@ async def calendar_ics(
         d = (it.get("next_episode_air_date") or "")[:10]
         if len(d) != 10:
             continue
-        start = d.replace("-", "")
-        end = (date.fromisoformat(d) + timedelta(days=1)).strftime("%Y%m%d")
+        start_at = ical.utc_stamp(it.get("next_episode_air_at"))
+        if start_at:  # the moment is known: a timed event as long as the episode (UTC, so no zone definition is needed)
+            minutes = it.get("runtime_minutes") or ical.DEFAULT_RUNTIME_MINUTES
+            when = [f"DTSTART:{start_at}", f"DTEND:{ical.utc_stamp(it['next_episode_air_at'], minutes)}"]
+        else:  # only the day: an all-day event
+            when = [f"DTSTART;VALUE=DATE:{d.replace('-', '')}",
+                    f"DTEND;VALUE=DATE:{(date.fromisoformat(d) + timedelta(days=1)).strftime('%Y%m%d')}"]
         s, n = it.get("next_episode_season") or 1, it.get("next_episode_number") or 1
         summary = f"{feed_title(it['title'], it.get('en_title'))} S{s:02d}E{n:02d}"
         if it.get("next_episode_title"):
@@ -73,8 +78,7 @@ async def calendar_ics(
             "BEGIN:VEVENT",
             f"UID:wt-{it['id']}-{s}-{n}@penguwatch",
             f"DTSTAMP:{stamp}",
-            f"DTSTART;VALUE=DATE:{start}",
-            f"DTEND;VALUE=DATE:{end}",
+            *when,
             f"SUMMARY:{_ics_escape(summary)}",
             f"DESCRIPTION:{_ics_escape('Streaming on ' + where if where else '')}",
             "TRANSP:TRANSPARENT",

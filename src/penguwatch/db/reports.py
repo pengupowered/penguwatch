@@ -166,6 +166,13 @@ class ReportsMixin:
     # --- Dashboard Summary Statistics ---
 
     async def get_dashboard_stats(self) -> Dict[str, Any]:
+        """The header's figures. Reused until the next write, and for at most a minute (the 30-day count moves with the
+        clock); each caller gets its own dict."""
+        from penguwatch.db.repository import minute_key  # here: the repository module imports this one
+        return dict(await self.derived(f"dashboard_stats:{minute_key()}", self._dashboard_stats,
+                                       family="dashboard_stats:"))
+
+    async def _dashboard_stats(self) -> Dict[str, Any]:
         db = await self.read_connection()
         only, only_params = self._current_member_sql()
         cursor = await db.execute(

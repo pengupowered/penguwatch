@@ -8,13 +8,12 @@ import logging
 from datetime import timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
-from penguwatch import telemetry
+from penguwatch import clock, telemetry
 from penguwatch.drivers import DRIVERS
-from penguwatch.drivers.base import LOCAL_ID, OP_REMOVE, OP_STATUS, SyncError, SyncOp
+from penguwatch.drivers.base import LOCAL_ID, OP_REMOVE, OP_STATUS, SYNC_TRIGGER, SyncError, SyncOp
 from penguwatch.models import Show, ShowStatus, MediaType
 from penguwatch.sync import ops as sync_ops
 from penguwatch.sync.active import LAST_ACCOUNT_KEY
-from penguwatch.sync.enrich import _iso, _utcnow
 
 logger = logging.getLogger("penguwatch.sync")
 
@@ -67,6 +66,22 @@ class PushMixin:
         for row in await self.repository.get_outbox():
             if row["id"] in wanted and (why := self.discard_refusal(row)):
                 raise DiscardRefused(why)
+        # What the library has is fetched BEFORE anything is deleted: a refusal (a reply over its size limit, the network)
+        # then leaves the rows and the titles as they were. A person asked for this, so a remembered refusal is retried.
+        provider = self.library.key_provider
+        found_by_media: Dict[str, Dict[Any, Any]] = {}
+        if self.library.is_connected():
+            media_of: Dict[Any, str] = {}
+            for row in await self.repository.get_outbox():
+                if row["id"] in wanted and row.get("remote_id") and row.get("driver") == self.driver:
+                    show = await self.repository.get_show_by_external_id(provider, row["remote_id"])
+                    media_of[row["remote_id"]] = show.media_type.value if show else row["operation"].media_type
+            token = SYNC_TRIGGER.set("manual")
+            try:
+                for media in set(media_of.values()):
+                    found_by_media[media] = {c.ids.get(provider): c for c in await self.library.entries(media)}
+            finally:
+                SYNC_TRIGGER.reset(token)
         rows = await self.repository.delete_outbox_ids(ids)
         still_pending = await self.repository.pending_remote_ids(self.driver)
         # key -> media type: from the title, or from the row's operation when the title is gone (a discarded removal)
@@ -74,13 +89,14 @@ class PushMixin:
                    if r.get("remote_id") and r.get("driver") == self.driver and r["remote_id"] not in still_pending}
         restored = removed = 0
         if targets and self.library.is_connected():
-            provider = self.library.key_provider
             by_media: Dict[str, List[Any]] = {}
             for key, media in targets.items():
                 show = await self.repository.get_show_by_external_id(provider, key)
                 by_media.setdefault(show.media_type.value if show else media, []).append(key)
             for media, keys in by_media.items():
-                found = {c.ids.get(provider): c for c in await self.library.entries(media)}
+                if media not in found_by_media:
+                    continue  # never fetched: do not read that as "not in the library"
+                found = found_by_media[media]
                 for key in keys:
                     if key in found:
                         await self._apply_change(found[key], set())
@@ -102,7 +118,9 @@ class PushMixin:
         return (await self.repository.get_state("sync_review_mode", "on")) != "off"
 
     async def _queue(self, op: SyncOp, show: Show, summary: Optional[str] = None,
-                     force_approved: bool = False, new_title: bool = False) -> bool:
+                     force_approved: bool = False, new_title: bool = False, restores: bool = False) -> bool:
+        """Queues `op` for the library. `restores`: the row puts back what a whole-title clear queued before it takes off
+        the account (Keep mine): it is never given up on (see _send_one)."""
         if not self.library.remote:
             return await self._queue_for_account(op, show)  # no account behind the library now
         key = show.ids.get(self.library.key_provider)
@@ -120,7 +138,7 @@ class PushMixin:
             op.if_missing = "edit"
         await self.repository.enqueue_outbox(self.driver, op, show.id, key,
                                              summary=summary or _summary(op, show, self.library.label),
-                                             approved=approved)
+                                             approved=approved, restores=restores)
         if approved:
             self.kick.set()
         return True
@@ -178,7 +196,7 @@ class PushMixin:
 
     async def _back_off(self, row: Dict[str, Any], error: str) -> None:
         attempts = (row.get("attempts") or 0) + 1
-        await self.repository.fail_outbox(row["id"], error, _iso(_utcnow() + timedelta(seconds=_backoff_seconds(attempts))))
+        await self.repository.fail_outbox(row["id"], error, clock.iso(clock.utc_now() + timedelta(seconds=_backoff_seconds(attempts))))
 
     async def _send_one(self, row: Dict[str, Any], blocked: set, stats: Optional[Dict[str, int]] = None) -> str:
         """Sends one outbox row. Returns "sent", "dropped" (duplicate or given up on: row deleted, not counted),
@@ -196,9 +214,15 @@ class PushMixin:
                 return "dropped"
             attempts = (row.get("attempts") or 0) + 1
             if e.permanent and attempts >= 3:
-                logger.error(f"Dropping {self.library.label} push {row['op']} for {key} after {attempts} attempts: {e}")
-                await self.repository.delete_outbox(row["id"])
-                return "dropped"
+                if row["payload"].get("restores"):
+                    # It puts back what a cleared history lost there: dropping it would leave the account cleared without
+                    # a word. It stays, backing off (its title's later rows wait behind it), shown in the outbox.
+                    logger.error(f"{self.library.label} push {row['op']} for {key} failed {attempts} times: {e}; kept "
+                                 "(it restores the watch history Keep mine cleared there) and tried again later")
+                else:
+                    logger.error(f"Dropping {self.library.label} push {row['op']} for {key} after {attempts} attempts: {e}")
+                    await self.repository.delete_outbox(row["id"])
+                    return "dropped"
             await self._back_off(row, str(e))
             blocked.add(key)
             return "kept"
@@ -313,10 +337,11 @@ class PushMixin:
         return sent
 
     async def queue_list_move(self, show: Show, status: ShowStatus, summary: Optional[str] = None,
-                              force_approved: bool = False, new_title: bool = False) -> bool:
-        """Queues the title's list status. `new_title`: the title was just added here (see _queue: add if missing)."""
+                              force_approved: bool = False, new_title: bool = False, restores: bool = False) -> bool:
+        """Queues the title's list status. `new_title`: the title was just added here (see _queue: add if missing);
+        `restores`: see _queue."""
         return await self._queue(sync_ops.status_op(show, status.value), show, summary=summary,
-                                 force_approved=force_approved, new_title=new_title)
+                                 force_approved=force_approved, new_title=new_title, restores=restores)
 
     async def remove_from_library(self, show: Show, force_approved: bool = False) -> bool:
         """Removes the title from the library's lists (and its watch history)."""

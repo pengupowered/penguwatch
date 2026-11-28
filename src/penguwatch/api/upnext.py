@@ -2,6 +2,7 @@
 
 from penguwatch import clock
 from penguwatch.api.schemas import TidyApplyRequest, TidyDismissRequest
+import copy
 import json
 from datetime import timedelta
 from typing import Dict, Any
@@ -9,9 +10,9 @@ from fastapi import Depends, HTTPException, Query
 from penguwatch.interest import score
 from penguwatch.models import Show, ShowStatus, Priority, MediaType, ShowCreateRequest
 from penguwatch.api.deps import AppContainer, get_container, get_repo, get_sync
-from penguwatch.db.repository import DatabaseRepository
+from penguwatch.db.repository import DatabaseRepository, minute_key
 from penguwatch.sync.engine import SyncEngine
-from penguwatch.api.titles import _create_title
+from penguwatch.sync.add_title import create_title
 from fastapi import APIRouter
 
 router = APIRouter(tags=["Up next"])
@@ -75,6 +76,14 @@ async def _unassigned(repo: DatabaseRepository) -> list:
 
 @router.get("/tidy", summary="Suggestions for tidying the library")
 async def get_tidy(months: int = Query(6, ge=1, le=60), repo: DatabaseRepository = Depends(get_repo)):
+    # Reused until the next write (a dismissal is one too) and for at most a minute (idle times and "aired" move with
+    # the clock); each caller gets its own copy
+    tidy = await repo.derived(f"tidy:{months}:{minute_key()}", lambda: _build_tidy(months, repo),
+                              family=f"tidy:{months}:")
+    return copy.deepcopy(tidy)
+
+
+async def _build_tidy(months: int, repo: DatabaseRepository) -> Dict[str, Any]:
     dismissed_ret = await _dismissed(repo, "returning")
     dismissed_stale = await _dismissed(repo, "stale")
     returning = []
@@ -120,7 +129,7 @@ async def tidy_apply(
             moved += 1
     for sq in payload.sequels:
         parent = await repo.get_show_by_id(sq.parent_id) if sq.parent_id else None
-        await _create_title(ShowCreateRequest(
+        await create_title(ShowCreateRequest(
             title=sq.title, ids=sq.ids, media_type=MediaType.ANIME,
             # a new season is for the people its parent is for; without a parent, the first member's
             status=payload.status, household=list(parent.household) if parent else [],

@@ -87,14 +87,20 @@ class OutboxMixin:
         remote_id: Any,
         summary: Optional[str] = None,
         approved: bool = True,
+        restores: bool = False,
     ) -> int:
+        """Queues one row. `restores` (stored in the payload): the row puts back what an earlier row of the title takes
+        off the account (Keep mine's whole-title clear), so delivery never gives up on it (sync.push._send_one)."""
+        payload = op.to_json()
+        if restores:
+            payload["restores"] = 1
         async with self.write() as db:
             if await _supersede_tx(db, driver, op, remote_id):
                 approved = False  # it meets an older native watch row it cannot trim: the person decides
             cursor = await db.execute(
                 "INSERT INTO sync_outbox (driver, show_id, remote_id, op, payload_json, next_attempt_at, summary, approved) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (driver, show_id, remote_id, op.kind, json.dumps(op.to_json()), _utcnow(), summary, 1 if approved else 0),
+                (driver, show_id, remote_id, op.kind, json.dumps(payload), _utcnow(), summary, 1 if approved else 0),
             )
         return cursor.lastrowid
 

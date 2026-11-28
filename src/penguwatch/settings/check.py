@@ -136,9 +136,7 @@ async def _run(config_path: Path, raw: dict, db_copy: Path, secrets_copy: Path, 
             problems += len(differ)
         else:
             out(f"services: none in config.yaml; {len(table)} in the table")
-        db = await repository.read_connection()
-        cursor = await db.execute("SELECT COUNT(*) FROM services WHERE user_edited = 1")
-        out(f"services edited by you (never refreshed by a release): {(await cursor.fetchone())[0]}")
+        out(f"services edited by you (never refreshed by a release): {await repository.count_edited_services()}")
 
         for key, why in report.items():
             if key not in file_keys:

@@ -37,7 +37,8 @@ async def _lookup_ref(catalog, q: str):
 
 @router.get("/catalog/search", summary="Search the catalogue", dependencies=[Depends(rate_limit("catalog-search", 30, 60))])
 async def search_catalog(
-    q: str = Query(..., min_length=1),
+    # 1,000: a pasted share link with its tracking parameters is often longer than 200 characters
+    q: str = Query(..., min_length=1, max_length=1000),
     type: str = Query("all", description="tv, anime, movie, shows (tv and anime) or all"),
     repo: DatabaseRepository = Depends(get_repo),
     drivers: ActiveDrivers = Depends(get_drivers),
@@ -51,6 +52,7 @@ async def search_catalog(
             break
     if catalog is None:
         raise HTTPException(status_code=400, detail="No catalogue is set up for search.")
+    lib = await repo.get_external_ids(catalog.key_provider)
     try:
         results = await _lookup_ref(catalog, q)
         if results is None:
@@ -58,13 +60,14 @@ async def search_catalog(
             plain = strip_accents(q)
             if not results and plain != q:  # catalogues often only know the plain spelling ("Shogun" for "Shōgun")
                 results = await catalog.search(plain, media_types)
-            # the drivers rank their own answers; this keeps the order whichever catalogue answered
-            results = rank_matches(q, results, names=title_names)[:MAX_RESULTS]
+            # the drivers rank their own answers; this keeps the order whichever catalogue answered, and puts the
+            # titles already in the library first among those whose initials are the query
+            results = rank_matches(q, results, names=title_names,
+                                   in_library=lambda r: r.ids.get(catalog.key_provider) in lib)[:MAX_RESULTS]
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
     all_services = await repo.get_services()
     services = {s.id: s.name for s in all_services}
-    lib = await repo.get_external_ids(catalog.key_provider)
     out = []
     for title in results:
         item = title_item(title)

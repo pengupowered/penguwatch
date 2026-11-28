@@ -4,10 +4,12 @@ from enum import Enum
 from typing import Annotated, List, Optional, Dict, Any, Literal, Union
 import re
 
-from pydantic import BaseModel, BeforeValidator, Field, computed_field, field_validator, model_serializer, model_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, Field, computed_field, field_validator, model_serializer, model_validator
 
+from penguwatch import clock
 from penguwatch.drivers.base import normal_ids
 from penguwatch.ratings import TitleRating
+from penguwatch.release import is_out
 
 _SERVICE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
@@ -71,7 +73,7 @@ class ServiceConfig(BaseModel):
     @classmethod
     def _check_includes(cls, value: List[str]) -> List[str]:
         for sid in value:
-            if not _SERVICE_ID_RE.match(sid):
+            if not _SERVICE_ID_RE.fullmatch(sid):
                 raise ValueError(f"invalid service id in includes: {sid!r}")
         if len(set(value)) != len(value):
             raise ValueError("includes must not contain duplicates")
@@ -100,6 +102,22 @@ def _ids(value: Any) -> TitleIds:
 NormalIds = Annotated[TitleIds, BeforeValidator(_ids)]
 
 
+_ID_TEXT = re.compile(r"[A-Za-z0-9_-]{1,200}")
+
+
+def _ids_are_plain(ids: TitleIds) -> TitleIds:
+    # a provider's id can end up in a URL path of that provider's driver ("1/../../users/settings" would reach another
+    # endpoint): a text id is letters, digits, "_" and "-" only (the driver also turns its number into an int)
+    for provider, value in ids.items():
+        if isinstance(value, str) and not _ID_TEXT.fullmatch(value):
+            raise ValueError(f"the {provider} id must be a number, or letters, digits, _ and - only")
+    return ids
+
+
+# NormalIds for what a client sends in a request body (a 422 for an id that is not plain)
+RequestIds = Annotated[NormalIds, AfterValidator(_ids_are_plain)]
+
+
 class Show(BaseModel):
     id: Optional[int] = None
     ids: NormalIds = Field(default_factory=dict)
@@ -123,14 +141,25 @@ class Show(BaseModel):
     # The member ids who want to watch it, in the members' order (people no longer in the household left out)
     household: Household = Field(default_factory=list)
     simkl_rating: Optional[float] = None
+    simkl_votes: Optional[int] = None
     imdb_rating: Optional[float] = None
+    # Which source imdb_rating really holds: "imdb", or the stand-in's name such as "mal" (an anime without an IMDb score);
+    # None: not recorded, taken as IMDb
+    imdb_rating_source: Optional[str] = None
     imdb_votes: Optional[int] = None
     user_rating: Optional[float] = None
     total_episodes: int = 0
     watched_episodes: int = 0
     aired_episodes: int = 0
+    # When the title first came out (YYYY-MM-DD), None while no catalogue has said; see penguwatch.release
+    released_on: Optional[str] = None
+    # The earliest air date among the title's episodes, when the library loaded it (not part of the API)
+    first_episode_on: Optional[str] = Field(default=None, exclude=True)
+    # ... and the earliest instant among the episodes that have one (the two together are what is_out reads)
+    first_episode_at: Optional[str] = Field(default=None, exclude=True)
     runtime_minutes: int = 45
     next_episode_air_date: Optional[str] = None
+    next_episode_air_at: Optional[str] = None  # the moment it airs (UTC, "2026-11-26T15:26:00Z"); None: only the day is known
     next_episode_season: Optional[int] = None
     next_episode_number: Optional[int] = None
     next_episode_title: Optional[str] = None
@@ -170,6 +199,13 @@ class Show(BaseModel):
 
     @computed_field  # type: ignore[prop-decorator]
     @property
+    def is_released(self) -> bool:
+        """Whether the title is out as of today in the household's zone (penguwatch.release.is_out)."""
+        return is_out(self.released_on, self.first_episode_on, self.aired_episodes, self.year, clock.today(),
+                      self.watched_episodes, self.first_episode_at, clock.utc_now())
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
     def episodes_left(self) -> int:
         if self.status in (ShowStatus.COMPLETED, ShowStatus.DROPPED):
             return 0
@@ -190,6 +226,8 @@ class Show(BaseModel):
             return False
         if self.episodes_left <= 0:
             return False
+        if not self.is_released:  # nothing to binge before it is out, whatever an episode count says
+            return False
         if self.media_type == MediaType.MOVIE or self.is_ended:
             return True
         # Unwatched episodes and nothing new scheduled: the current season is complete
@@ -204,6 +242,7 @@ class Episode(BaseModel):
     number: int
     title: Optional[str] = None
     air_date: Optional[str] = None
+    air_at: Optional[str] = None  # the moment it airs (UTC, "2026-11-26T15:26:00Z"); None: only the day is known
     is_watched: bool = False
     watched_at: Optional[str] = None
 
@@ -213,7 +252,7 @@ class ShowCreateRequest(BaseModel):
     year: Optional[int] = None
     # The title's ids (from a catalogue search): {"imdb": "tt...", "tmdb": 1396, ...}. With an id the catalogue
     # knows, the title is looked up by it; without, by name.
-    ids: NormalIds = Field(default_factory=dict)
+    ids: RequestIds = Field(default_factory=dict)
     media_type: Optional[MediaType] = None
     network: Optional[str] = None
     service_id: Optional[str] = None

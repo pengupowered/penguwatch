@@ -20,7 +20,7 @@ def _panel(root, name, order, **extra):
 
 
 def test_panels_are_found_in_their_order_with_their_dialogs_and_styles(tmp_path):
-    _panel(tmp_path, "second", 20, route="two", key="t", bar=True)
+    _panel(tmp_path, "second", 20, route="two", key="t")
     first = _panel(tmp_path, "first", 10)
     (first / "help.html").write_text("<div class='modal' id='help'></div>")
     (first / "extra.css").write_text("")
@@ -33,8 +33,8 @@ def test_panels_are_found_in_their_order_with_their_dialogs_and_styles(tmp_path)
     found = ui.discover(tmp_path)
     assert [p.id for p in found.panels] == ["first", "second"]
     one, two = found.panels
-    assert one.route == "first" and one.short == "First" and not one.bar and one.tab == "first-tab"
-    assert two.route == "two" and two.key == "t" and two.bar
+    assert one.route == "first" and one.short == "First" and one.tab == "first-tab"
+    assert two.route == "two" and two.key == "t"
     assert one.dialogs == ("panels/first/help.html",)
     assert one.css == ("panels/first/extra.css", "panels/first/panel.css")
     assert found.dialog_templates == ("panels/first/help.html", "dialogs/shared/dialog.html")

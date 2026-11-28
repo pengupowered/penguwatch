@@ -12,7 +12,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, Response
 from fastapi.templating import Jinja2Templates
 
-from penguwatch import __version__, activity
+from penguwatch import __version__, activity, clock
+from penguwatch.history import zone_name
 from penguwatch import notify_component, telemetry_component, webhooks_component
 from penguwatch.activity import ActivityMiddleware
 from penguwatch.api import component as api_component
@@ -106,6 +107,7 @@ app.openapi = _openapi_with_stable_marks  # operations of the documented API car
 # Order matters (last added = outermost): observability sees every request, including the ones
 # the security layer rejects, so blocked requests show up in the metrics.
 security_config = SecurityConfig.from_env()
+security_config.warn_if_short_token()
 app.add_middleware(ActivityMiddleware, tracker=activity.tracker)  # innermost: only requests security let through
 # Level 5, not the default 9: on the largest responses it is ~2.5x faster for a few percent more bytes.
 app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
@@ -171,13 +173,22 @@ async def serve_dashboard(request: Request):
     container = getattr(request.app.state, "container", None)  # None before startup (and in template tests)
     household = container.config.household if container else HouseholdConfig()
     display = container.config.display if container else DisplayConfig()
-    return templates.TemplateResponse(
+    page = templates.TemplateResponse(
         request=request, name="index.html",
         context={"version": ASSET_VERSION, "modules": JS_MODULES, "ui": page_ui.ui(), "grafana_links": grafana.links(),
                  "household": household, "household_json": json.dumps(household.page_members()),
+                 "time_zone": zone_name(clock.tz()),
                  "looks": themes.page_list(ASSET_VERSION), "look_default": themes.resolve_default(display.theme),
-                 "effects": display.effects},
+                 "effects": display.effects, "phone_tabs": list(display.phone_tabs)},
     )
+    # A tag of the page's bytes, and "no-cache" (keep a copy, ask before using it): a reload with nothing changed is
+    # a 304 with no body; a new release or a changed setting changes the bytes, so the page is never stale.
+    tag = 'W/"' + hashlib.sha256(page.body).hexdigest()[:32] + '"'
+    headers = {"ETag": tag, "Cache-Control": "private, no-cache"}
+    if tag in [t.strip() for t in request.headers.get("if-none-match", "").split(",")]:
+        return Response(status_code=304, headers=headers)
+    page.headers.update(headers)
+    return page
 
 
 def main():

@@ -11,7 +11,8 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from penguwatch.drivers.base import Episode, RelatedTitle, ScheduledEpisode, Title, state_key
 from penguwatch.drivers.tvmaze import mapper
-from penguwatch.drivers.tvmaze.client import TvmazeClient, TvmazeError
+from penguwatch.drivers.guard import MB
+from penguwatch.drivers.tvmaze.client import OTHER_LIMIT, TvmazeClient, TvmazeError
 from penguwatch.models import MediaType
 from penguwatch.textsearch import rank_matches
 
@@ -31,6 +32,10 @@ class TvmazeService:
         self.client = client
         self.repository = repository
         self.options = options
+        # live: read from the options object at every call (the settings manager updates it in place)
+        if client is not None:  # (a few tests build the service around no client)
+            client.reply_limit = lambda group: (options.max_episode_list_reply_mb * MB if group == "episodes"
+                                                else OTHER_LIMIT)
         self.library = None
         self.discovery = None
         self.catalog = TvmazeCatalog(self)
@@ -87,8 +92,13 @@ class TvmazeCatalog:
         tid = ids.get(NAME)
         if not tid:
             return None
-        raw = await self.service.client.get(f"/shows/{int(tid)}/episodes", missing_ok=True)
+        raw = await self.service.client.get(f"/shows/{int(tid)}/episodes", missing_ok=True, group="episodes",
+                                            what=f"episode list of TVmaze title {int(tid)}")  # too large: raises
         return mapper.parse_episodes(raw)  # a show TVmaze dropped has none
+
+    def episode_limit_bytes(self) -> int:
+        """The size limit an episode list is read under now (the engine compares it with the one a refusal was under)."""
+        return self.service.client.reply_limit("episodes")
 
     async def related(self, media_type: str, ids: Mapping[str, Any]) -> Optional[List[RelatedTitle]]:
         return []  # TVmaze does not relate shows to each other

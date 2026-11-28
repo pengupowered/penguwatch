@@ -8,7 +8,6 @@ import pytest
 
 from penguwatch.catalog import load_catalog
 from penguwatch.config import AppConfig
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import ServiceConfig
 from penguwatch.secrets import SecretStore
 from penguwatch.settings.hub import SettingsHub
@@ -17,14 +16,6 @@ from penguwatch.settings.manager import SettingsManager
 from tests.test_api import setup_test_app  # noqa: F401  (fixture)
 
 CATALOG = {s.id: s for s in load_catalog()}
-
-
-@pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "penguwatch.db"))
-    await r.initialize()
-    yield r
-    await r.close()
 
 
 async def marks(repo) -> dict:

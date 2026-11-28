@@ -62,7 +62,7 @@ async def test_fresh_db_reaches_latest_version(repo):
     await repo.initialize()
     db = await repo.get_connection()
     cur = await db.execute("SELECT MAX(version) FROM schema_migrations")
-    assert (await cur.fetchone())[0] == len(MIGRATIONS)
+    assert (await cur.fetchone())[0] == MIGRATIONS[-1][0]
 
 
 async def test_legacy_db_gains_column(tmp_path):

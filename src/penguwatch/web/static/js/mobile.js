@@ -1,6 +1,6 @@
-// Mobile chrome: the "More" sheet behind the bottom bar. The bar shows the tabs marked for it (data-bar, from each
-// tab's panel.json); the sheet lists the others. Navigation itself stays in tabs.js: sheet items click the original
-// (hidden) .nav-btn.
+// Mobile chrome: the "More" sheet behind the bottom bar. The bar shows the tabs of the Display > Phone tab bar
+// setting (data-bar="<place>", written by the server); the sheet lists the others. Navigation itself stays in
+// tabs.js: sheet items click the original (hidden) .nav-btn.
 import { state } from "./state.js";
 
 function focusables(sheet) {

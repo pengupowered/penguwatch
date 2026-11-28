@@ -160,6 +160,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"penguwatch: cannot create the data folder {Path(settings['db'][0]).parent}: {exc}", file=sys.stderr)
         return 1
+    paths.tighten_data_dir(Path(settings["data"][0]))  # 0700 also for a folder that was made 0755 (the container's)
     from penguwatch import main as app_main  # imported late: it builds the whole app
 
     app_main.main()
@@ -260,6 +261,7 @@ def make_backup(db: Path, to: Optional[str] = None, now: Optional[datetime] = No
     parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     folder.mkdir(mode=0o700)
     try:
+        # Direct SQL on purpose (D12): `penguwatch backup` runs offline on a read-only connection, with no repository.
         con = sqlite3.connect(f"file:{quote(str(db.resolve()))}?mode=ro", uri=True, timeout=30)
         try:
             con.execute("VACUUM INTO ?", (str(folder / paths.DB_FILE),))

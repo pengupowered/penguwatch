@@ -61,6 +61,22 @@ async def test_simkl_oauth2_device_flow():
     assert poll_approved["access_token"] == "token_approved_xyz"
 
 
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_device_code_from_the_page_goes_into_the_path_only_when_it_is_a_code():
+    """The connect step's state comes back from the page; its user_code is the last segment of GET /oauth/pin/{code}."""
+    client = SimklClient(client_id="test_client_123")
+    route = respx.get(f"{SIMKL_BASE_URL}/oauth/pin/ABC12").respond(json={"result": "KO", "message": "pending"})
+    any_other = respx.route(host="api.simkl.com")
+    for bad in ("../users/settings", "ABC12/../../sync/all-items", "ABC12?x=1", "AB C", "", "A" * 17, "ÀBC", 12345,
+                "abc%2F..", "ABC12\n"):
+        res = await client.poll_pin_token(user_code=bad)
+        assert res["result"] == "KO" and "not valid" in res["message"], bad
+    assert not any_other.called and not route.called
+    assert (await client.poll_pin_token(user_code="ABC12")) == {"result": "KO", "message": "pending"}
+    assert route.called
+
 def test_simkl_parse_show_item():
     client = SimklClient(client_id="test_client_123")
     repo = DatabaseRepository(":memory:")
@@ -133,3 +149,40 @@ def test_simkl_parse_anime_item():
     assert show.episodes_left == 1
     assert show.imdb_rating == 7.2  # MAL rating fallback
     assert show.household == []  # nobody named: the repository stores the first member
+
+
+def test_a_login_link_is_kept_only_when_it_is_https_on_simkl():
+    from penguwatch.drivers.simkl.service import safe_login_url
+    ok = ["https://simkl.com/pin", "https://simkl.com/pin?user_code=ABC12", "https://www.simkl.com/pin/ABC12"]
+    assert [safe_login_url(u) for u in ok] == ok
+    for bad in ["http://simkl.com/pin", "javascript:alert(1)", "https://simkl.com.evil.example/pin",
+                "https://evil.example/simkl.com", "https://user@simkl.com/pin", "https://evilsimkl.com/pin",
+                "//simkl.com/pin", "https://simkl.com:bad/pin", "https://simkl.com/pin\nx", None, 5, "x" * 600]:
+        assert safe_login_url(bad) is None, bad
+
+
+async def test_connect_offers_no_link_when_simkl_sends_a_foreign_one():
+    from types import SimpleNamespace
+    from penguwatch.drivers.simkl.options import SimklOptions
+    from penguwatch.drivers.simkl.service import SimklLibrary
+
+    class Client:
+        client_id = "cid"
+        access_token = None
+
+        async def get_pin(self):
+            return {"user_code": "ABC12", "verification_uri_complete": "https://evil.example/pin?c=ABC12",
+                    "verification_uri": "https://simkl.com/pin", "interval": 5, "expires_in": 900}
+
+    async def ensure_credentials():
+        pass
+
+    lib = SimklLibrary(SimpleNamespace(client=Client(), repository=None, options=SimklOptions(), ensure_credentials=ensure_credentials))
+    step = await lib.connect()
+    assert step.kind == "code" and step.url == "https://simkl.com/pin"  # the bad link is skipped, the next one used
+    Client.get_pin = lambda self: _coro({"user_code": "A", "verification_uri": "javascript:alert(1)"})
+    assert (await lib.connect()).url is None
+
+
+async def _coro(value):
+    return value

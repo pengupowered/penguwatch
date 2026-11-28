@@ -11,18 +11,22 @@ from penguwatch.settings import env as settings_env
 from penguwatch.settings import registry
 from penguwatch.settings.registry import LISTS, NOT_ON_PAGE, SECRET_SLOTS, SECTION_IDS, SETTINGS, Setting
 
-# The 28 settings by section, in page order
+# The 40 settings by section, in page order
 EXPECTED = {
     "household": ["household.members"],
-    "sync": ["simkl.auto_sync_interval_minutes", "simkl.idle_after_hours", "simkl.idle_sync_interval_minutes"],
+    "sync": ["simkl.auto_sync_interval_minutes", "simkl.idle_after_hours", "simkl.idle_sync_interval_minutes",
+             "simkl.sync_pace"],
     "optimizer": ["optimizer.max_active_services", "optimizer.household_priority_boost",
                   "optimizer.ready_to_binge_boost"],
     "notifications": ["notify.kind", "notify.hour", "notify.renewal_warning_days"],
-    "display": ["display.theme", "display.effects", "server.timezone"],
+    "display": ["display.theme", "display.effects", "display.phone_tabs", "server.timezone"],
     "integrations": ["mcp.enabled", "display.grafana_url"],
     "sources": ["drivers.library", "drivers.catalog", "drivers.schedule", "drivers.discovery"],
     "advanced": ["optimizer.value_window_days", "optimizer.unused_hours", "history.bulk_min", "server.log_level",
-                 "simkl.app_name", "tvmaze.schedule_max_titles", "tvmaze.rate_limit_calls",
+                 "simkl.app_name", "simkl.call_pause_seconds", "simkl.details_per_pass", "simkl.episode_lists_per_pass",
+                 "simkl.refresh_age_percent", "simkl.max_library_reply_mb", "simkl.max_ratings_reply_mb",
+                 "simkl.max_episode_list_reply_mb", "simkl.max_discovery_reply_mb", "simkl.max_other_reply_mb",
+                 "tvmaze.schedule_max_titles", "tvmaze.max_episode_list_reply_mb", "tvmaze.rate_limit_calls",
                  "tvmaze.rate_window_seconds", "tvmaze.timeout_seconds"],
 }
 # The variables that pin a setting or a slot
@@ -38,7 +42,7 @@ RESTART = {"drivers.library", "drivers.catalog", "drivers.schedule", "drivers.di
 def test_the_sections_hold_the_designed_settings_in_page_order():
     assert [s.id for s in registry.SECTIONS] == list(EXPECTED)
     assert {section: [s.key for s in registry.in_section(section)] for section in SECTION_IDS} == EXPECTED
-    assert len(SETTINGS) == 28
+    assert len(SETTINGS) == 40
 
 
 def test_every_registry_key_resolves_to_a_field():

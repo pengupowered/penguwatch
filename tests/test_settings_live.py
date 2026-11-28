@@ -9,6 +9,7 @@ sync library, the notifier, the dispatcher, the optimizer's plan, the History an
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -130,6 +131,19 @@ def sync_attr(name):
     return observe
 
 
+def pace_of(field):
+    """A field of the pace the engine works at, which it reads from the live options on every round."""
+    async def observe(rig):
+        return getattr(rig.engine.pace, field)
+    return observe
+
+
+def client_limit(group):
+    async def observe(rig):
+        return rig.engine.service.client.reply_limit(group)
+    return observe
+
+
 async def _plan(rig):
     return await rig.optimizer.calculate_plan()
 
@@ -185,6 +199,14 @@ async def _effects_default(rig):
         return (await ac.get("/api/themes")).json()["effects"]
 
 
+async def _phone_bar(rig):
+    """The routes on the page's phone bar, in the bar's order."""
+    async with client() as ac:
+        html = (await ac.get("/")).text
+    found = re.findall(r'data-route="(\w+)"[^>]*data-bar="(\d)"', html)
+    return [route for route, _ in sorted(found, key=lambda f: int(f[1]))]
+
+
 async def _bulk_groups(rig):
     async with client() as ac:
         return (await ac.get("/api/history", params={"days": 7})).json()["bulk_groups"]
@@ -216,6 +238,18 @@ ENTRIES: Dict[str, Entry] = {
     "simkl.auto_sync_interval_minutes": Entry(10, sync_attr("pull_interval_minutes")),
     "simkl.idle_after_hours": Entry(24, sync_attr("idle_after_hours")),
     "simkl.idle_sync_interval_minutes": Entry(240, sync_attr("idle_pull_interval_minutes")),
+    # how aggressive the upkeep is: the pace the engine reads from the live options on every round
+    "simkl.sync_pace": Entry("fast", pace_of("name")),
+    "simkl.call_pause_seconds": Entry(0.1, pace_of("pause_override_s")),
+    "simkl.details_per_pass": Entry(7, pace_of("details_per_pass")),
+    "simkl.episode_lists_per_pass": Entry(8, pace_of("lists_per_pass")),
+    "simkl.refresh_age_percent": Entry(300, pace_of("age_percent")),
+    # the size limit the running client reads a reply under, in bytes (the client reads the options at every call)
+    "simkl.max_library_reply_mb": Entry(7, client_limit("library"), expect=7 * 1024 * 1024),
+    "simkl.max_ratings_reply_mb": Entry(7, client_limit("ratings"), expect=7 * 1024 * 1024),
+    "simkl.max_episode_list_reply_mb": Entry(7, client_limit("episodes"), expect=7 * 1024 * 1024),
+    "simkl.max_discovery_reply_mb": Entry(7, client_limit("discovery"), expect=7 * 1024 * 1024),
+    "simkl.max_other_reply_mb": Entry(7, client_limit("other"), expect=7 * 1024 * 1024),
     # optimizer: the plan the running optimizer calculates
     "optimizer.max_active_services": Entry(5, lambda r: _attr(_plan(r), "max_active_services")),
     "optimizer.household_priority_boost": Entry(7.5, lambda r: _boost(r, "household_priority_boost")),
@@ -230,6 +264,7 @@ ENTRIES: Dict[str, Entry] = {
     # display / integrations
     "display.theme": Entry("nord", _theme_default),
     "display.effects": Entry(False, _effects_default),
+    "display.phone_tabs": Entry(["schedule", "library"], _phone_bar),
     "server.timezone": Entry("Pacific/Auckland", lambda r: _value(str(clock.tz()))),
     "mcp.enabled": Entry(True, _mcp_status, expect=200),
     "display.grafana_url": Entry("https://grafana.example.com:3000", lambda r: _value(
@@ -238,6 +273,7 @@ ENTRIES: Dict[str, Entry] = {
     "history.bulk_min": Entry(4, _bulk_groups, expect=0, prepare=lambda r: _seed_bulk(r.repo)),
     "server.log_level": Entry("debug", lambda r: _value(logging.getLogger().level), expect=logging.DEBUG),
     "tvmaze.schedule_max_titles": Entry(200, config_value("tvmaze", "schedule_max_titles")),
+    "tvmaze.max_episode_list_reply_mb": Entry(7, config_value("tvmaze", "max_episode_list_reply_mb")),
 }
 RESTART = {key for key, setting in registry.BY_KEY.items() if not setting.live}
 
@@ -303,7 +339,7 @@ def test_the_appliers_of_the_contract_are_registered_by_their_components(rig):
     assert rig.hub.subscribers(Change.of(slots=["webhook.home.secret"])) == ["webhooks.hooks"]
     # settings the optimizer, History, /mcp and the page read per use have no applier
     for key in ("optimizer.value_window_days", "optimizer.unused_hours", "history.bulk_min", "mcp.enabled", "display.theme",
-                "display.effects"):
+                "display.effects", "display.phone_tabs"):
         assert rig.hub.subscribers(Change.of(keys=[key])) == [], key
 
 

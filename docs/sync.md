@@ -15,7 +15,17 @@ in [the second half of this page](#simkl); with `drivers: {library: local}` ther
 
 **Review mode (on by default):** nothing is sent and nothing from the account is applied until you approve it. Your
 local changes wait in the outbox as *awaiting approval*, and changes found on the account are staged for review (under
-*Review Changes* in *Services & Sync*); approve or discard them there. Turning review mode off only affects new changes:
+*Review Changes* in *Services & Sync*); approve or discard them there. Declining a change from the account (**Keep mine**) queues, already approved, whatever
+makes the account match PenguWatch again: a status, a rating (or its removal), episodes, a removed title (its
+watched episodes, list status and rating again) and a watched **count** that differs where one side has no per-episode
+detail (the account's episodes are cleared for the title and PenguWatch's sent again, its watched specials too, or, with
+only a count here, the first N episodes of the account's own list or of the title's list). Episodes are only taken off
+the account (cleared, or unwatched) when PenguWatch can name every episode it counts, numbered as the account numbers
+them: the first N of the account's own list, or episodes of a title whose list comes from the account's own catalogue
+(an anime's TVmaze list may number them otherwise). When it cannot, nothing is taken away: if the account has fewer, only the episodes
+PenguWatch can name are added; if it has more, it keeps its count. The entry says so ("Keep mine cannot make the account
+match") before you choose. The episodes, status and rating that follow a clear are never given up on: a refused one stays
+in the outbox, retrying, instead of being dropped after three tries. Turning review mode off only affects new changes:
 those go out (and are applied) automatically, while changes already waiting for approval stay unapproved until you
 approve or discard them. The very first import into an empty library is applied directly.
 
@@ -72,11 +82,16 @@ catalogue only) or carry the `local` id (added while the library was local). In 
 you to approve. A listing that comes back empty while more than five titles of that type are held locally is treated
 as a failed answer, and nothing is removed.
 
-**Enrichment:** separately from the library, the engine refreshes each title's details, episode list, sequels and
-ratings from the **catalogue** drivers (the library driver's own catalogue answers for a title that has its id, so
+**Enrichment:** separately from the library, the engine refreshes each title's details (with its sequels and
+ratings) and episode list from the **catalogue** drivers (the library driver's own catalogue answers for a title that has its id, so
 episode numbers stay those of the account; otherwise the first that knows the title's id answers; one title at a time, a pause between
 calls, a limit per cycle and a 24 h back-off per title after a failure), and the air schedule from the **schedule**
-drivers. These run in every mode, with or without an account.
+drivers. These run in every mode, with or without an account. They run after the pull, under a lock of their own: a
+**Sync now** pushes and pulls, answers, and the refresh carries on in the background (the answer says `"upkeep":
+"background"`). One refresh runs at a time and one more may wait; a request that finds one waiting joins it. A click
+on progress, an episode or a season never waits for a stored episode list to be fetched again: a list older than 12 hours
+is used at once and fetched in the background; only a title with no episode list waits for one (at most 3 seconds, then
+the click goes on without it and the fetch finishes behind it).
 
 The first sync after connecting (or **Full Re-sync**) reads the whole library once. After that, syncs are deltas.
 
@@ -100,13 +115,50 @@ PenguWatch follows SIMKL's [Sync guide](https://api.simkl.org/guides/sync) and k
   The open page refreshing itself does not count as use; the next real interaction triggers one sync.
 * **Each cycle** makes one `/sync/activities` call, and fetches lists only for the buckets that changed
   (with `date_from`). Changes waiting in review are not re-fetched until SIMKL moves again.
-* **Per-title refreshes** (details, episode lists, sequels) run one at a time, 0.5 s apart, at most 25
-  titles per cycle; the rest follow on later cycles.
+* **Per-title refreshes** (details, episode lists) run one at a time, a pause apart, a limited number of titles per
+  round, after the pull and outside the sync lock, so **Sync now** answers after the pull and never waits for them
+  ([How aggressive](#how-aggressive) has the numbers). A completed anime's sequels come with its details: one request,
+  not a second pass.
+* **Calendar files, not lists:** the schedule reads SIMKL's public calendar files (`data.simkl.in/calendar/tv.json` and
+  `anime.json`: every episode about to air in the next five weeks, with its moment, for every title) instead of the
+  airing lists and your account's calendars. A file is not asked for again within its `max-age` (5 hours), and after
+  that the request carries `If-None-Match` / `If-Modified-Since`: an unchanged file is answered `304` and nothing is read
+  again. The trending files work the same way. The files held the same moments as the airing list for every episode
+  both had (9 of 9 in the 2026-11-26 sample); an entry at midnight means SIMKL knows the day and not the time.
+* **The calendar saves episode-list requests:** when the calendar shows an episode a stored list lacks, or one on
+  another day, that title's list is fetched at the next round (once for each thing it shows). While the calendar was read
+  in the last day, a list of a show you are watching is fetched every 3 days instead of every 20 hours. A time the
+  calendar gives for an episode the list has is set on it without a request.
 * **Pushes** go out immediately once approved, batched, regardless of idleness.
+* **Reply size:** a reply is read only up to a limit (Settings, Advanced; [Configuration](configuration.md)). A library
+  list over it is asked for one status at a time. A status that is still over it fails the sync of that media type only:
+  the others sync, nothing of that type is removed, the sync is reported as failed with the list and what to do, and the
+  cursor is not stored. That list is not asked for again for 24 hours unless its limit changed or you press Sync now.
+
+### How aggressive
+
+Settings > Sync > **How aggressive** (`simkl.sync_pace`) sets how hard PenguWatch works to keep details and episode lists
+up to date. It does not change how often your account is checked for changes: that is the three intervals above.
+
+| | Gentle | **Normal** (what PenguWatch always did) | Fast |
+|---|---|---|---|
+| Pause between two requests | 1 s | **0.5 s** | 0.2 s |
+| Titles whose details are fetched per round | 10 | **25** | 60 |
+| Titles whose episode list is fetched per round | 10 | **25** | 60 |
+| Titles read right after a pull (a few changes / the first import) | 40 / 250 | **80 / 500** | 120 / 800 |
+| How old stored data may get | twice the usual | **the usual** | half the usual |
+
+The usual ages: details 14 days (30 days for a title that has ended, 90 for a movie; a completed anime stays at 14 days
+because its sequels come with its details); the episode list of a title you are watching 20 hours (3 days while the
+calendar covers it), of Plan to Watch and On Hold 3 days (30 days when it has ended: nothing is coming), of a completed
+title that is still running 4 days. Each title's age is stretched by up to 20 % by a fixed amount of its own, so titles
+fetched on the same day do not all fall due on the same day. Under Advanced the pause, the two per-round numbers and the
+age (in per cent) can be set one by one; they win over the choice, and empty takes the choice's. There are no parallel
+requests in any choice: SIMKL's answer takes 0.05 to 0.2 s, so the pause is what limits the speed.
 
 English and alternative titles (`en_title`, `alt_titles`) are read during the normal enrichment, with no extra SIMKL
 calls. Titles whose alternative titles were never fetched are filled in over the following sync cycles (anime first)
-under the same limits (25 per cycle, 0.5 s apart, 24 h back-off); the log says how many remain. The add-title search
+under the same limits (the choice's titles per round, a pause apart, 24 h back-off); the log says how many remain. The add-title search
 retries once with the accent-stripped query when an accented one finds nothing.
 
 ### Login and automatic renewal

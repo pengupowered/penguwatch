@@ -13,10 +13,12 @@ import {
   STATUS_LABELS,
   displayTitle,
   esc,
+  fmtAirTime, fmtAirWhen,
   householdShared,
   icon,
   keepOneTicked,
   mediaIcon,
+  notOutBadge,
   ratingBadges,
   showToast,
   statusOptionsFor,
@@ -86,27 +88,27 @@ function renderShowDetail(show) {
         ${subtitleHtml(show)}
         <div class="detail-facts">${facts}</div>
         ${genres ? `<div class="detail-facts">${genres}</div>` : ""}
-        <div class="detail-badges">${ratingBadges(show)} ${links ? `<span class="detail-links">${links}</span>` : ""}</div>
+        <div class="detail-badges">${notOutBadge(show)} ${ratingBadges(show)} ${links ? `<span class="detail-links">${links}</span>` : ""}</div>
         <p class="detail-overview">${esc(show.overview || "No overview available.")}</p>
       </div>
     </div>
     <p class="fine detail-credits" id="detail-credits" hidden></p>
     <div class="detail-controls">
-      <label>Status<select class="input" data-call="detailPatchField" data-on="change" data-args='[${show.id}, "status", "$value"]'>${statusOptionsFor(show)}</select></label>
-      <label>Your rating<select class="input" data-call="detailRate" data-on="change" data-args='[${show.id}, "$value"]'>${ratingOptions}</select></label>
+      <label>Status<select class="input" data-call="detailPatchField" data-on="change" data-args='[${Number(show.id)}, "status", "$value"]'>${statusOptionsFor(show)}</select></label>
+      <label>Your rating<select class="input" data-call="detailRate" data-on="change" data-args='[${Number(show.id)}, "$value"]'>${ratingOptions}</select></label>
       ${householdShared ? `<div class="detail-who" data-show="${show.id}"><span class="detail-who-l" id="detail-who-l">Who's watching</span>${whoToggles(show.household, { name: "detail-who", label: "Who's watching", attrs: ' aria-labelledby="detail-who-l"' })}</div>` : ""}
-      <label>Priority<select class="input" data-call="detailPatchField" data-on="change" data-args='[${show.id}, "priority", "$value"]'>
+      <label>Priority<select class="input" data-call="detailPatchField" data-on="change" data-args='[${Number(show.id)}, "priority", "$value"]'>
         <option value="high" ${show.priority === "high" ? "selected" : ""}>High</option>
         <option value="medium" ${show.priority === "medium" ? "selected" : ""}>Normal</option>
         <option value="low" ${show.priority === "low" ? "selected" : ""}>Low</option></select></label>
-      <label>Streams on<select class="input" data-call="detailPatchField" data-on="change" data-args='[${show.id}, "service_id", "$value"]'>
+      <label>Streams on<select class="input" data-call="detailPatchField" data-on="change" data-args='[${Number(show.id)}, "service_id", "$value"]'>
         <option value="">(Unassigned)</option>${serviceOptions}</select></label>
       <label class="detail-notes">Notes<textarea class="input" rows="2" placeholder="e.g. waiting for season 3, watch with the kids…"
-        data-call="detailPatchField" data-on="change" data-args='[${show.id}, "notes", "$value"]'>${esc(show.notes || "")}</textarea></label>
+        data-call="detailPatchField" data-on="change" data-args='[${Number(show.id)}, "notes", "$value"]'>${esc(show.notes || "")}</textarea></label>
     </div>
     <section class="detail-ratings" id="show-ratings" aria-label="Ratings"></section>
     <div class="detail-actions">
-      ${isMovie ? `<button class="btn sm outline" data-call="detailPatchField" data-args='[${show.id}, "status", "${show.status === "completed" ? "plantowatch" : "completed"}"]'>${show.status === "completed" ? `${icon("check")}Watched (undo)` : `${icon("film")}Mark watched`}</button>` : ""}
+      ${isMovie ? `<button class="btn sm outline" data-call="detailPatchField" data-args='[${Number(show.id)}, "status", "${show.status === "completed" ? "plantowatch" : "completed"}"]'>${show.status === "completed" ? `${icon("check")}Watched (undo)` : `${icon("film")}Mark watched`}</button>` : ""}
       <button class="btn sm danger" data-action="delete-show" data-id="${show.id}" data-title="${esc(displayTitle(show))}" data-linked="${syncsToLibrary(show) ? "true" : "false"}">${icon("trash")}Remove</button>
     </div>`;
   const credits = attributionsFor(show);
@@ -222,6 +224,18 @@ async function detailPatch(showId, body) {
   }
 }
 
+// "2026-11-27 10:26 AM": an episode that has not aired shows its time (household zone); one that has keeps its date.
+function episodeDate(e) {
+  const day = e.air_date ? e.air_date.slice(0, 10) : "";
+  const time = !e.aired && e.air_at ? fmtAirTime(e.air_at) : "";
+  return time ? `${day} ${time}` : day;
+}
+
+// The next new episode, worded as on Up Next: "today 10:26 AM", "Thu 27 Nov, 10:26 AM", "tomorrow"
+function nextNewWhen(show) {
+  return fmtAirWhen(show.next_episode_air_at, show.next_episode_air_date);
+}
+
 function renderEpisodes(data) {
   const show = data.show;
   emit("show-updated", show);   // keeps the library card in step with whatever changed in here
@@ -237,13 +251,15 @@ function renderEpisodes(data) {
   document.getElementById("episodes-summary").innerHTML = `
     <span class="num">${show.watched_episodes} of ${show.aired_episodes || "?"} aired episodes watched</span>
     ${show.next_to_watch ? `<span class="next-pill">${icon("play", "sm")}Up next: <strong>${esc(show.next_to_watch)}</strong></span>` : ""}
-    ${show.next_episode_air_date ? `<span class="muted">Next new episode: ${esc(show.next_episode_air_date)}</span>` : ""}
+    ${show.next_episode_air_date ? `<span class="muted">Next new episode: ${esc(nextNewWhen(show))}</span>` : ""}
     <span class="grow"></span>
     <button class="btn sm outline" data-action="progress-prompt" data-id="${show.id}" data-title="${esc(displayTitle(show))}" data-watched="${show.watched_episodes}" data-aired="${show.aired_episodes || show.total_episodes || 0}">${icon("edit")}Set count</button>
-    <button class="btn sm" data-call="loadEpisodes" data-args='[${show.id}, true]'>${icon("refresh")}Refresh list</button>`;
+    <button class="btn sm" data-call="loadEpisodes" data-args='[${Number(show.id)}, true]'>${icon("refresh")}Refresh list</button>`;
   const body = document.getElementById("episodes-body");
+  // the last refresh of this title's list was over the size limit (Settings > Advanced): what is listed is the stored list
+  const tooLarge = data.list_too_large ? `<div class="result st-warn">${icon("warn")}<span>Episode list too large to refresh; showing the stored one.</span></div>` : "";
   if (!data.seasons.length) {
-    body.innerHTML = `<div class="empty">${icon("info")}<span>${
+    body.innerHTML = `${tooLarge}<div class="empty">${icon("info")}<span>${
       Object.keys(show.ids || {}).length ? "No episode list is available for this title yet." : "This title isn't linked to a catalogue, so only the episode count is tracked."
     }</span></div>`;
     return;
@@ -252,7 +268,7 @@ function renderEpisodes(data) {
     const m = /^S(\d+)/i.exec(show.next_to_watch || "");
     return m ? parseInt(m[1], 10) : data.seasons[data.seasons.length - 1].number;
   })();
-  body.innerHTML = data.seasons
+  body.innerHTML = tooLarge + data.seasons
     .map((season) => {
       const done = season.aired > 0 && season.watched >= season.aired;
       const eps = season.episodes
@@ -260,10 +276,10 @@ function renderEpisodes(data) {
           (e) => `
           <label class="ep-row ${e.is_watched ? "ep-watched" : ""} ${e.aired ? "" : "ep-future"}">
             <input type="checkbox" ${e.is_watched ? "checked" : ""} ${e.aired ? "" : "disabled"}
-              data-call="toggleEpisode" data-on="change" data-args='[${show.id}, ${e.season}, ${e.number}, "$checked"]'>
+              data-call="toggleEpisode" data-on="change" data-args='[${Number(show.id)}, ${Number(e.season)}, ${Number(e.number)}, "$checked"]'>
             <span class="ep-num">E${String(e.number).padStart(2, "0")}</span>
             <span class="ep-title">${esc(e.title || "Episode " + e.number)}</span>
-            <span class="ep-date">${e.air_date ? esc(e.air_date.slice(0, 10)) : ""}</span>
+            <span class="ep-date">${esc(episodeDate(e))}</span>
           </label>`
         )
         .join("");
@@ -272,7 +288,7 @@ function renderEpisodes(data) {
           <summary>
             <span class="season-name">Season ${season.number}</span>
             <span class="season-progress ${done ? "done" : ""}">${done ? icon("check", "sm") : ""}${season.watched}/${season.aired}${season.episodes.length > season.aired ? ` (+${season.episodes.length - season.aired} upcoming)` : ""}</span>
-            <button class="btn sm ${done ? "" : "outline"}" data-call="toggleSeason" data-prevent="1" data-args='[${show.id}, ${season.number}, ${!done}]'>
+            <button class="btn sm ${done ? "" : "outline"}" data-call="toggleSeason" data-prevent="1" data-args='[${Number(show.id)}, ${Number(season.number)}, ${!done}]'>
               ${done ? "Unmark season" : "Mark season watched"}
             </button>
           </summary>

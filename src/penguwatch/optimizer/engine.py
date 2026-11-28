@@ -21,7 +21,7 @@ from penguwatch.models import (
     Priority,
 )
 from penguwatch.config import OptimizerConfig
-from penguwatch.db.repository import DatabaseRepository
+from penguwatch.db.repository import DatabaseRepository, minute_key
 
 logger = logging.getLogger("penguwatch.optimizer")
 
@@ -51,7 +51,16 @@ class SubscriptionOptimizer:
         return self.config.unused_hours
 
     async def calculate_plan(self) -> OptimizerPlan:
-        """Calculates optimal subscription rotation, binge readiness scores, and savings."""
+        """Calculates optimal subscription rotation, binge readiness scores, and savings.
+
+        Reused until the next write, for at most a minute (it moves with the date) and only with the same settings
+        (they are changed in place); each caller gets its own copy."""
+        settings = repr((self.value_window_days, self.unused_hours, sorted(self.config.model_dump().items())))
+        plan = await self.repository.derived(f"optimizer_plan:{minute_key()}:{settings}", self._calculate_plan,
+                                             family="optimizer_plan:")
+        return plan.model_copy(deep=True)
+
+    async def _calculate_plan(self) -> OptimizerPlan:
         services = await self.repository.get_services()
         all_shows = await self.repository.get_shows()
         viewing = await self.repository.get_service_value(self.value_window_days)
@@ -256,13 +265,15 @@ class SubscriptionOptimizer:
 
     @staticmethod
     def _order_shows(shows: List[Show], scores: Optional[Dict[int, int]]) -> List[Show]:
-        """Likely-interest score (then IMDb, title) when scores are given, else priority then IMDb."""
+        """Likely-interest score (then IMDb, title) when scores are given, else priority then IMDb. Titles that are not
+        out yet come after those that are (their ratings come from a few early voters)."""
         if scores is not None:
-            return sorted(shows, key=lambda s: (-scores.get(s.id, 0), -(s.imdb_rating or 0.0), s.title))
+            return sorted(shows, key=lambda s: (not s.is_released, -scores.get(s.id, 0), -(s.imdb_rating or 0.0), s.title))
         return sorted(
             shows,
             key=lambda s: (
                 0 if s.priority == Priority.HIGH else (1 if s.priority == Priority.MEDIUM else 2),
+                not s.is_released,
                 -(s.imdb_rating or 0.0),
             ),
         )

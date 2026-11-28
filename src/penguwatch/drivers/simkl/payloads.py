@@ -53,6 +53,8 @@ def build(op: SyncOp) -> Dict[str, Any]:
             if op.watched_at:
                 ep["watched_at"] = op.watched_at
             seasons.setdefault(s, []).append(ep)
+        if not seasons:  # no episodes named: the whole title (its watch history cleared, or all of it marked)
+            return {"shows": [{"ids": ids}]}
         return {"shows": [{"ids": ids, "seasons": [{"number": s, "episodes": e} for s, e in seasons.items()]}]}
     if op.kind == OP_STATUS:
         return {"to": op.status, bucket(op): [{"ids": ids, "to": op.status}]}

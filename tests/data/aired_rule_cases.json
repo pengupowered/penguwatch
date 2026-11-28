@@ -1,0 +1,21 @@
+{
+  "about": "Cases of the rule 'has this episode aired': the instant when there is one, else the date. The server's release.episode_aired (tests/test_aired_rule_cases.py, which also runs every SQL form of the rule on the same rows) and the page's hasAired in js/util.js (tests/ui/steps/upnext.mjs) both have to give `aired` for each. `now` is the instant the rule is asked at and `today` the household's date then (the page's household zone must put `now` on `today`: noon UTC does so for every zone from UTC-12 to UTC+11).",
+  "now": "2026-11-27T12:00:00Z",
+  "today": "2026-11-27",
+  "cases": [
+    {"name": "an instant a second ago", "air_at": "2026-11-27T11:59:59Z", "air_date": "2026-11-27", "aired": true},
+    {"name": "an instant exactly now", "air_at": "2026-11-27T12:00:00Z", "air_date": "2026-11-27", "aired": true},
+    {"name": "an instant a second away", "air_at": "2026-11-27T12:00:01Z", "air_date": "2026-11-27", "aired": false},
+    {"name": "the instant wins over an earlier date", "air_at": "2026-11-27T20:00:00Z", "air_date": "2026-11-26", "aired": false},
+    {"name": "the instant wins over a later date", "air_at": "2026-11-27T01:00:00Z", "air_date": "2026-11-28", "aired": true},
+    {"name": "no instant, the date is today", "air_at": null, "air_date": "2026-11-27", "aired": true},
+    {"name": "no instant, the date is yesterday", "air_at": null, "air_date": "2026-11-26", "aired": true},
+    {"name": "no instant, the date is tomorrow", "air_at": null, "air_date": "2026-11-28", "aired": false},
+    {"name": "an empty instant counts as none", "air_at": "", "air_date": "2026-11-26", "aired": true},
+    {"name": "a date-time in the date column is cut to its day", "air_at": null, "air_date": "2026-11-27T20:00:00Z", "aired": true},
+    {"name": "a date-time in the date column, tomorrow, is not yet", "air_at": null, "air_date": "2026-11-28T00:00:00Z", "aired": false},
+    {"name": "a date-time in the date column, yesterday late", "air_at": null, "air_date": "2026-11-26T23:59:59Z", "aired": true},
+    {"name": "neither an instant nor a date", "air_at": null, "air_date": null, "aired": false},
+    {"name": "an empty date", "air_at": null, "air_date": "", "aired": false}
+  ]
+}

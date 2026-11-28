@@ -5,21 +5,13 @@ import json
 import pytest
 
 from penguwatch.api.sync_review import get_sync_review
-from penguwatch.db.repository import DatabaseRepository
-from penguwatch.drivers.simkl.client import SimklClient
 from penguwatch.models import MediaType, Show, ShowStatus
-from tests.simkl_helpers import simkl_engine
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "titles.db"), key_providers=("simkl",))
-    await repo.initialize([])
-    await repo.set_state("sync_review_mode", "on")
-    client = SimklClient(client_id="cid", access_token="tok")
-    yield repo, simkl_engine(client, repo)
-    await client.aclose()
-    await repo.close()
+async def env(make_sync_env):
+    repo, _client, sync = await make_sync_env("titles.db", [], retry0=False, review_mode="on", key_providers=("simkl",))
+    return repo, sync
 
 
 async def test_outgoing_and_incoming_rows_carry_the_english_name(env):

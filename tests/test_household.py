@@ -217,7 +217,8 @@ async def test_shared_filter_counts_only_current_members(three):
 async def test_decide_takes_member_or_shared(three):
     async with client() as ac:
         for title, who in (("Solo", [P2]), ("Pair", [P1, P3])):
-            await ac.post("/api/shows", json={"title": title, "household": who, "status": "plantowatch"})
+            await ac.post("/api/shows", json={"title": title, "household": who, "status": "plantowatch",
+                                               "year": 2020, "aired_episodes": 8})
         base = {"only_active_services": False}
         shared = (await ac.post("/api/decide/pick", json={**base, "shared": True})).json()
         mine = (await ac.post("/api/decide/pick", json={**base, "member": P2})).json()
@@ -248,7 +249,7 @@ async def test_a_new_season_is_for_its_parents_people(three, monkeypatch):
         seen["household"] = payload.household
         return None
 
-    monkeypatch.setattr(upnext, "_create_title", fake_create)
+    monkeypatch.setattr(upnext, "create_title", fake_create)
     async with client() as ac:
         parent = (await ac.post("/api/shows", json={"title": "S1", "household": [P2, P3]})).json()["id"]
         res = await ac.post("/api/tidy/apply", json={"status": "plantowatch",

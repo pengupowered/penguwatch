@@ -58,7 +58,19 @@ TITLES = [
     ("Quiet Thunder", 2025, "movie", None, "plantowatch", "person1", "medium", 7.0, 6.8, None, 0, ["Action"]),
     ("Winter Signal", 2022, "movie", None, "completed", "both", "low", 6.9, 7.0, None, 1, ["Thriller"]),
     ("Lighthouse Row", 2024, "show", "Acme Plus", "watching", "person2", "medium", 7.4, 7.2, (1, 8), 2, ["Drama"]),
+    # Not out yet, with the high ratings a handful of early voters give (see UNRELEASED)
+    ("Midnight Signal", 2027, "show", "Netflix", "plantowatch", "both", "medium", 9.8, 9.6, None, 0, ["Thriller", "Sci-Fi"]),
+    ("Hollow Pines: The Film", None, "movie", None, "plantowatch", "person1", "medium", 9.9, 9.7, None, 0, ["Horror"]),
 ]
+# Air times (the Up Next steps read them): this one has an episode that aired earlier today, a few minutes before the
+# library was built, and is the one next to watch; this one is caught up, and its next episode airs later today
+AIRED_EARLIER_TODAY = "Starlit Ramen"
+AIRS_LATER_TODAY = "Lighthouse Row"
+# Titles not out yet: days from today until release (None: no date announced). Their first episode or release is
+# later than today, so Library shows "Not out yet" and every rating sort puts them after the titles that are out.
+UNRELEASED = {"Midnight Signal": 120, "Hollow Pines: The Film": None}
+# Anime whose IMDb column holds their MyAnimeList score (the card says MAL, not IMDb)
+MAL_STAND_IN = ("Starlit Ramen", "Sky Forge Academy")
 # What the account's activity listing said at the last (made-up) sync
 DEMO_ACTIVITY = {"all": "2020-01-01T00:00:00Z"}
 # Titles nobody has watched for months (Tidy offers to move a stalled one to Plan to watch; a service only they are on
@@ -131,6 +143,13 @@ async def build(path: str, signed_in: bool = False, people: int = 2) -> None:
     for sid in ACTIVE:
         await repo.set_service_active(sid, True, renewal_day=sum(map(ord, sid)) % 27 + 1)
     today = date.today()
+    now = datetime.now(timezone.utc)
+    # the moments: five minutes ago, and later today (three hours on, but not past the end of the day: at least five
+    # minutes from now)
+    earlier = now - timedelta(minutes=5)
+    end_of_day = datetime.combine(now.date(), datetime.min.time(), tzinfo=timezone.utc) + timedelta(days=1, minutes=-1)
+    later = max(now + timedelta(minutes=5), min(now + timedelta(hours=3), end_of_day))
+    stamp = lambda moment: moment.strftime("%Y-%m-%dT%H:%M:%SZ")  # noqa: E731
     ids = []
     for i, (title, year, kind, network, status, who, prio, simkl, imdb, shape, watched, genres) in enumerate(TITLES):
         media = {"show": MediaType.SHOW, "anime": MediaType.ANIME, "movie": MediaType.MOVIE}[kind]
@@ -141,6 +160,14 @@ async def build(path: str, signed_in: bool = False, people: int = 2) -> None:
                     is_ended=status in ("completed", "dropped"), simkl_id=900000 + i)
         if kind == "movie":
             show.total_episodes, show.watched_episodes = 1, watched
+            show.aired_episodes = 0 if title in UNRELEASED else 1  # a movie has aired once it is out
+            if year and title not in UNRELEASED:
+                show.released_on = f"{year}-06-15"
+        if title in UNRELEASED:
+            days = UNRELEASED[title]
+            show.released_on = (today + timedelta(days=days)).isoformat() if days is not None else None
+        if title in MAL_STAND_IN:
+            show.imdb_rating_source = "mal"
         show_id = await repo.upsert_show(show)
         ids.append(show_id)
         if not shape:
@@ -153,9 +180,15 @@ async def build(path: str, signed_in: bool = False, people: int = 2) -> None:
         # Airing: the last three episodes are still to come, one a week, on a different weekday for each title.
         # Finished: the whole run is over.
         first = (today - timedelta(days=7 * (total - 3) - 1 - i % 6)) if airing else today - timedelta(days=7 * total + 30)
+        if title == AIRS_LATER_TODAY:  # two episodes out a week apart, the third later today, then weekly
+            first = today - timedelta(days=14)
         episodes = [{"season": s, "number": n, "title": f"Chapter {n}",
                      "air_date": (first + timedelta(days=7 * ((s - 1) * per + n - 1))).isoformat()}
                     for s in range(1, seasons + 1) for n in range(1, per + 1)]
+        if title == AIRED_EARLIER_TODAY:  # the next one to watch aired minutes ago
+            episodes[watched].update(air_date=earlier.date().isoformat(), air_at=stamp(earlier))
+        if title == AIRS_LATER_TODAY:
+            episodes[watched].update(air_date=later.date().isoformat(), air_at=stamp(later))
         await repo.upsert_episode_list(show_id, episodes)
         ago = STALE.get(title, 2)
         # Spread the watched episodes back from the newest (every title at its own pace) so the History tab has a

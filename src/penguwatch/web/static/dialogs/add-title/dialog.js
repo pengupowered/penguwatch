@@ -84,7 +84,7 @@ async function performCatalogSearch() {
           ${
             item.in_library
               ? `<span class="badge quiet st-good">${icon("ok")}Tracked</span>`
-              : `<button class="btn sm outline" data-call="addShowFromSearch" data-args='[${idx}]'>${icon("plus")}Track</button>`
+              : `<button class="btn sm outline" data-call="addShowFromSearch" data-args='[${Number(idx)}]'>${icon("plus")}Track</button>`
           }
         </div>`;
       })

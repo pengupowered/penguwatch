@@ -8,8 +8,12 @@
 #                                        (e.g. --seed --command python -m tests.characterization record ...)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# One image per checkout, so test runs in parallel work trees never use each other's build
-IMAGE="localhost/penguwatch-test:$(basename "$ROOT" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.\n-' '-')"
+# A run whose containers dump core fails (scripts/lib-crash-check.sh).
+. "$ROOT/scripts/lib-crash-check.sh"
+crash_check_begin
+# One image per checkout, run by id, so test runs in parallel work trees never use each other's build; the work tree's
+# previous image (and those of deleted work trees) are removed after the build: no dangling images (scripts/lib-test-image.sh)
+. "$ROOT/scripts/lib-test-image.sh"
 
 # The container is locked down (the tests run dependency code, and a test-only package must not reach the host):
 #   --timeout          podman itself kills the container after this long, also when this script was killed
@@ -20,11 +24,12 @@ IMAGE="localhost/penguwatch-test:$(basename "$ROOT" | tr 'A-Z' 'a-z' | tr -c 'a-
 #                      /work (TMPDIR: pytest's temporary directories and the test databases). /work allows exec because
 #                      the install-script tests write stub programs (a fake curl) there and run them
 #   --memory = --memory-swap   a memory cap with no swap; --pids-limit caps processes and threads
+#   --cpu-shares       a low CPU weight: the live apps on the host come first when it is busy (TEST_CPU_ARGS)
 run_args=(--rm --timeout "${PENGUWATCH_TEST_TIMEOUT:-900}" --network none --cap-drop=ALL
           --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,size=256m,nosuid,nodev,noexec
           --tmpfs /var/tmp:rw,size=16m,nosuid,nodev,noexec --tmpfs /dev/shm:rw,size=16m,nosuid,nodev,noexec
           --tmpfs /work:rw,size=1g,nosuid,nodev,exec
-          --memory 2g --memory-swap 2g --pids-limit 512 -e HOME=/tmp -e TMPDIR=/work)
+          --memory 2g --memory-swap 2g --pids-limit 512 -e HOME=/tmp -e TMPDIR=/work "${TEST_CPU_ARGS[@]}")
 seed_mount=""
 cmd=(python -m pytest -q -p no:cacheprovider)
 if [ "${1:-}" = "--seed" ]; then
@@ -42,5 +47,5 @@ fi
 
 [ -z "$seed_mount" ] || run_args+=(-v "$seed_mount")
 
-podman build -q --build-arg "APT_REFRESH=$(date -u +%Y-%m-%d)" -f "$ROOT/Dockerfile.test" -t "$IMAGE" "$ROOT" >/dev/null
-exec podman run "${run_args[@]}" "$IMAGE" "${cmd[@]}" "$@"
+build_test_image penguwatch-test "$ROOT" Dockerfile.test --build-arg "APT_REFRESH=$(date -u +%Y-%m-%d)"
+crash_check_run podman run "${run_args[@]}" "$built" "${cmd[@]}" "$@"

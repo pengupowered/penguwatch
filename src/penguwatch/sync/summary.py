@@ -8,10 +8,14 @@ status code and a fixed sentence.
 """
 
 import re
-from typing import Any, Dict, Optional
+from datetime import datetime, timezone
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
-from penguwatch.db.repository import DatabaseRepository
-from penguwatch.sync.engine import SyncEngine
+from penguwatch import clock
+
+if TYPE_CHECKING:  # the engine and the repository are only named in annotations: telemetry imports this module
+    from penguwatch.db.repository import DatabaseRepository
+    from penguwatch.sync.engine import SyncEngine
 
 RESULT_FIELDS = ("status", "mode", "pushed", "updated", "enriched", "duration_s", "trigger")
 _WORD = re.compile(r"^[a-z][a-z_ -]{0,23}$")
@@ -53,10 +57,10 @@ def _result_value(value: Any) -> Any:
         return value
     if isinstance(value, (int, float)):
         return value
-    return value if isinstance(value, str) and _WORD.match(value) else None
+    return value if isinstance(value, str) and _WORD.fullmatch(value) else None
 
 
-async def library_summary(sync: SyncEngine, repo: DatabaseRepository) -> Dict[str, Any]:
+async def library_summary(sync: "SyncEngine", repo: "DatabaseRepository") -> Dict[str, Any]:
     library = sync.library
     local = getattr(library, "local_status", None)  # a driver's status() may call the service: only local_status is used
     if local is not None:
@@ -83,4 +87,33 @@ async def library_summary(sync: SyncEngine, repo: DatabaseRepository) -> Dict[st
             "outgoing_failing": sum(1 for o in outbox if o["approved"] and o.get("attempts")),
             "incoming_to_review": incoming,
         },
+    }
+
+
+def age_seconds(iso: Optional[str]) -> float:
+    """Seconds since an ISO time stamp; -1 when there is none or it cannot be read."""
+    if not iso:
+        return -1.0
+    try:
+        when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (clock.utc_now() - when).total_seconds())
+    except ValueError:
+        return -1.0
+
+
+async def sync_facts(sync: Optional["SyncEngine"]) -> Dict[str, Any]:
+    """The library driver's sync state (the System tab, /metrics and the state gauges)."""
+    if sync is None:
+        return {"driver": None, "label": None, "authenticated": False, "last_sync": None, "last_error": None,
+                "review_mode": None}
+    return {
+        "driver": sync.library.name,
+        "label": sync.library.label,
+        "remote": sync.library.remote,
+        "authenticated": sync.library.is_connected(),
+        "last_sync": await sync.get_state("last_sync"),
+        "last_error": await sync.get_state("last_error"),
+        "review_mode": await sync.review_mode(),
     }

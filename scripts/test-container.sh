@@ -12,13 +12,16 @@
 # container has --network none); the database is created in the volume; a SIGTERM stops it cleanly.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# A run whose containers dump core fails (scripts/lib-crash-check.sh).
+. "$ROOT/scripts/lib-crash-check.sh"
+crash_check_begin
 ENGINE="${CONTAINER:-podman}"
 IMAGE="localhost/penguwatch-ci:$(basename "$ROOT" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_.\n-' '-')"
-BUILD_ARGS=()
+BUILD_ARGS=(); STAGES="build wheel"   # the builder stages this build goes through (scripts/lib-test-image.sh)
 BUILD=1
 while [ $# -gt 0 ]; do
     case "$1" in
-        --prebuilt) BUILD_ARGS=(--build-arg WHEEL_STAGE=wheel-prebuilt) ;;
+        --prebuilt) BUILD_ARGS=(--build-arg WHEEL_STAGE=wheel-prebuilt); STAGES="wheel" ;;
         --image) IMAGE="${2:?--image needs a name}"; BUILD=0; shift ;;
         -h|--help) sed -n '2,14p' "${BASH_SOURCE[0]}"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
@@ -32,13 +35,31 @@ ok() { echo "ok: $*"; }
 version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' "$ROOT/src/penguwatch/__init__.py" | head -n1)"
 [ -n "$version" ] || fail "cannot read __version__"
 
+CPU_ARGS=()
+if [ "$ENGINE" = podman ]; then
+    # Podman: one image per work tree, run by id; the previous ones (and those of deleted work trees) are removed after
+    # the build, and the container gets a low CPU weight (scripts/lib-test-image.sh)
+    . "$ROOT/scripts/lib-test-image.sh"
+    CPU_ARGS=("${TEST_CPU_ARGS[@]}")
+fi
 if [ "$BUILD" = 1 ]; then
-    "$ENGINE" build --build-arg "APT_REFRESH=$(date -u +%Y-%m-%d)" "${BUILD_ARGS[@]}" -t "$IMAGE" "$ROOT"
+    if [ "$ENGINE" = podman ]; then
+        build_test_stages penguwatch-ci "$ROOT" Dockerfile "$STAGES" "${BUILD_ARGS[@]}"
+        build_test_image penguwatch-ci "$ROOT" Dockerfile --build-arg "APT_REFRESH=$(date -u +%Y-%m-%d)" "${BUILD_ARGS[@]}"
+        IMAGE="$built"
+    else
+        "$ENGINE" build --build-arg "APT_REFRESH=$(date -u +%Y-%m-%d)" "${BUILD_ARGS[@]}" -t "$IMAGE" "$ROOT"
+    fi
 fi
 
 tmp="$(mktemp -d)"
 name="penguwatch-test-$$"
-cleanup() { "$ENGINE" rm -f "$name" >/dev/null 2>&1 || true; "$ENGINE" volume rm -f "$name-data" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
+cleanup() {
+    local rc=$?
+    "$ENGINE" rm -f "$name" >/dev/null 2>&1 || true; "$ENGINE" volume rm -f "$name-data" >/dev/null 2>&1 || true; rm -rf "$tmp"
+    crash_check_end "$rc" || rc=$?
+    exit "$rc"
+}
 trap cleanup EXIT
 cat > "$tmp/config.yaml" <<'YAML'
 household:
@@ -50,7 +71,7 @@ chmod 644 "$tmp/config.yaml"
 
 "$ENGINE" volume create "$name-data" >/dev/null
 # The same restrictions as compose: read-only root, a tmpfs, no capabilities, no new privileges; plus no network.
-"$ENGINE" run -d --name "$name" --network none --read-only --tmpfs /tmp --cap-drop ALL \
+"$ENGINE" run -d --name "$name" --network none --read-only --tmpfs /tmp --cap-drop ALL "${CPU_ARGS[@]}" \
     --security-opt no-new-privileges:true -v "$name-data:/app/data" -v "$tmp/config.yaml:/app/config.yaml:ro,Z" \
     "$IMAGE" >/dev/null
 

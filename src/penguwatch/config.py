@@ -210,6 +210,16 @@ class HouseholdConfig(BaseModel):
         return [{"id": m.id, "name": m.name} for m in self.members]
 
 
+PHONE_TABS_DEFAULT = ("upnext", "optimizer", "library")
+PHONE_TABS_MAX = 4
+
+
+def phone_tab_routes() -> List[str]:
+    """The routes of the page's tabs (penguwatch.ui), in tab order: what display.phone_tabs may name."""
+    from penguwatch import ui as page_ui
+    return [p.route for p in page_ui.ui().panels]
+
+
 class DisplayConfig(BaseModel):
     """How the page looks. `theme` is the theme a browser shows until its person picks one in the header menu. An id
     that no theme has is not an error here (themes are folders, found at run time): the page falls back to `default`
@@ -222,6 +232,31 @@ class DisplayConfig(BaseModel):
     effects: bool = True
     # The Grafana base URL the page header links to; "" = no links (PENGUWATCH_GRAFANA_URL wins while set)
     grafana_url: str = ""
+    # The tabs of the phone's bottom bar, in order (their #/<route>s; "More" is always last and is not in the list).
+    # Default: Up Next, Plan, Library, what the bar was before this was a setting. ui_type "tabs": the Settings tab shows
+    # an ordered pick of the page's tabs (GET /api/settings/schema `choices`)
+    phone_tabs: List[str] = Field(default_factory=lambda: list(PHONE_TABS_DEFAULT), min_length=1,
+                                  max_length=PHONE_TABS_MAX, json_schema_extra={"ui_type": "tabs"})
+
+    @field_validator("phone_tabs", mode="before")
+    @classmethod
+    def _phone_tabs(cls, value):
+        """A route no tab has (an old config, a removed panel) is dropped with a log line; a repeated route and more
+        than PHONE_TABS_MAX are refused; what is left is at least one tab (else the model's min_length refuses it)."""
+        if isinstance(value, str):
+            value = [value]
+        if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+            raise ValueError("display.phone_tabs: a list of tab names (for example upnext, library)")
+        known = phone_tab_routes()
+        kept = []
+        for route in value:
+            if route not in known:
+                logger.warning("display.phone_tabs: %r is no tab of the page; left out", route)
+            elif route in kept:
+                raise ValueError(f"display.phone_tabs: {route} is in the list twice")
+            else:
+                kept.append(route)
+        return kept
 
     @field_validator("theme")
     @classmethod

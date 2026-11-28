@@ -4,10 +4,10 @@ Records which homeguard commit this copy came from and the SHA-256 of each vendo
 FILES are the Python files in this package, SCRIPTS the PowerShell modules copied to <app>/scripts/.
 """
 
-COMMIT = "82f1127"
+COMMIT = "29c8d68"
 FILES = {
     "__init__.py": "035b4c21661fbffe3d455b70580a68bed3fb54f460d837d090ba2da6f45dcdc7",
-    "db.py": "7df9c8dc66acb331a330cedf568d4dc059c3e99dd34870d8eb4f9d8b8ec0e19a",
-    "security.py": "d859214340681b4743f83544fad594135db5e00dbb1b92f36c3c19ccdf45f1c6",
+    "db.py": "52c6b9bf4aa3c5c39aa2bec9fef59edd4bed3ed6ef7fcb2f46c7e161b84975c2",
+    "security.py": "bc62bcc916ce39f1d3e4c612e042ce38159f2807c5f24103dd1321a23a33006e",
 }
 SCRIPTS = {}

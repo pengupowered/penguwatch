@@ -107,3 +107,159 @@ async def test_system_endpoint_reports_idle_backoff(setup_test_app):
     assert isinstance(sync["idle"], bool)
     assert sync["effective_interval_minutes"] in (sync["interval_minutes"], max(sync["interval_minutes"], 180))
     assert sync["last_interaction_age_seconds"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_aiosqlite_never_logs_a_statements_values(tmp_path):
+    """At the debug level aiosqlite logs every statement with its parameters; the stored login tokens are parameters.
+    configure_logging pins that logger (like httpx and httpcore) so even root at DEBUG leaves no such record."""
+    from penguwatch.db.repository import DatabaseRepository
+    from penguwatch.observability import configure_logging
+
+    marker = "tok-MARKER-4f9a2c71"
+    root = logging.getLogger()
+    saved = (list(root.handlers), root.level, logging.getLogger("aiosqlite").level)
+    seen = []
+
+    class Collect(logging.Handler):
+        def emit(self, record):
+            seen.append(record.getMessage())
+
+    try:
+        configure_logging()
+        root.setLevel(logging.DEBUG)
+        root.addHandler(Collect())
+        repo = DatabaseRepository(str(tmp_path / "t.db"))
+        await repo.initialize([])
+        await repo.set_state("driver.simkl.access_token", marker)
+        assert await repo.get_state("driver.simkl.access_token") == marker
+        await repo.close()
+    finally:
+        root.handlers[:] = saved[0]
+        root.setLevel(saved[1])
+        logging.getLogger("aiosqlite").setLevel(saved[2])
+    assert seen, "debug records from other loggers should still arrive (the test must be able to see logs)"
+    assert not [m for m in seen if marker in m]
+    assert logging.getLogger("aiosqlite").level == logging.WARNING or saved[2] == logging.WARNING
+
+
+def test_redact_is_fast_on_a_long_run_of_letters():
+    """A 64,000-character URL path used to take ~45 s in the third pattern (quadratic); now it is linear and capped."""
+    import time
+    for text in ("/" + "a" * 64_000, "/" + "a-1" * 30_000, "x-" * 50_000 + "api-ke"):
+        start = time.perf_counter()
+        redact(text)
+        assert time.perf_counter() - start < 0.1
+
+
+def test_redact_keeps_its_output_on_header_samples():
+    assert redact("simkl-api-key: abcdef0123456789") == "simkl-api-key: ***"
+    assert redact("X-Api-Key=abcdef0123456789xyz") == "X-Api-Key=***"
+    assert redact('{"api-key": "abcdef0123456789"}') == '{"api-key": "***"}'
+    assert redact("Authorization: Bearer abcdef0123456789") == "Authorization: Bearer ***"
+    assert redact("short api-key: abc") == "short api-key: abc"
+
+
+def test_redact_works_on_a_capped_length_only():
+    secret = "api_key=hunter2hunter2"
+    assert "hunter2" not in redact("a" * 100_000 + secret)
+    assert redact("a " * 50_000 + secret).endswith(" api_key=***")
+    assert len(redact("a" * 100_000)) < 20_000 and len(redact("a " * 100_000)) < 20_000
+    assert redact("short " + secret) == "short api_key=***"
+
+
+def _long_traceback() -> str:
+    frames = "".join(f'  File "/app/src/penguwatch/x{i}.py", line {i}, in f{i}\n    await something_long_{i}(a, b, c)\n'
+                     for i in range(300))
+    return "Traceback (most recent call last):\n" + frames + "RuntimeError: THE REAL CAUSE token=abcdef0123456789"
+
+
+def test_redact_keeps_the_end_of_a_long_traceback():
+    """A long traceback keeps its first and its last lines: the last one names the exception, the cause."""
+    tb = _long_traceback()
+    assert len(tb) > 16_384
+    out = redact(tb)
+    assert out.startswith("Traceback (most recent call last):\n")
+    assert out.endswith("RuntimeError: THE REAL CAUSE token=***")
+    assert "characters cut]" in out and len(out) < 16_384 + 100
+    assert 'line 0, in f0' in out and 'line 299, in f299' in out
+
+
+def test_redact_never_keeps_part_of_a_credential_cut_in_the_middle():
+    """Where the middle of a long text is dropped, a credential whose name is cut off would no longer be recognised:
+    the kept pieces start and end where no credential can be (a space, a quote, an &)."""
+    for shift in range(0, 40, 3):
+        secret = "S3CRETVALUE" * 3
+        tail = "x" * shift + " token=" + secret + " " + "y " * 4090  # the tail's cut lands in or near the secret
+        head = "z " * 4090 + "Authorization: Bearer " + secret + "w" * shift  # so does the head's
+        out = redact(head + "m" * 20_000 + tail)
+        assert "S3CRET" not in out and "VALUE" not in out, shift
+
+
+def test_redact_stays_linear_on_long_texts():
+    import time
+    for text in ("a" * 1_000_000, "a " * 500_000, "&" * 1_000_000, "x" * 500_000 + " " + "y" * 500_000):
+        start = time.perf_counter()
+        redact(text)
+        assert time.perf_counter() - start < 0.2
+
+
+def test_json_log_keeps_the_end_of_a_long_exception():
+    import sys
+
+    try:
+        raise RuntimeError("THE REAL CAUSE " + "x " * 10_000 + "Bearer abcdef0123456789")
+    except RuntimeError:
+        rec = logging.LogRecord("penguwatch.t", logging.ERROR, __file__, 1, "boom", (), sys.exc_info())
+    out = json.loads(JsonFormatter().format(rec))
+    assert out["exc"].startswith("Traceback") and out["exc"].endswith("Bearer ***")
+
+
+def test_text_log_redacts_the_traceback():
+    """PENGUWATCH_LOG_FORMAT=text (the default): the message was redacted, the traceback after it was not."""
+    import io
+    from penguwatch.config import EnvOverrides
+    from penguwatch.observability import configure_logging
+
+    root = logging.getLogger()
+    saved = (list(root.handlers), root.level)
+    try:
+        configure_logging(EnvOverrides(PENGUWATCH_LOG_FORMAT="text"))
+        buf = io.StringIO()
+        root.handlers[0].setStream(buf)
+        lg = logging.getLogger("penguwatch.textlog")
+        try:
+            raise RuntimeError("GET https://api.example/x?client_id=abcdef0123456789 Authorization: Bearer abcdef0123456789")
+        except RuntimeError:
+            lg.exception("failed with Bearer abcdef0123456789")
+        try:
+            raise RuntimeError("a long one " + "x " * 10_000 + "THE CAUSE token=abcdef0123456789")
+        except RuntimeError:
+            lg.exception("long")
+    finally:
+        root.handlers[:] = saved[0]
+        root.setLevel(saved[1])
+    out = buf.getvalue()
+    assert "failed with Bearer ***" in out
+    assert "abcdef0123456789" not in out, out[-2000:]
+    assert "client_id=***" in out and "Authorization: Bearer ***" in out
+    assert "THE CAUSE token=***" in out
+
+
+@pytest.mark.asyncio
+async def test_request_log_line_cuts_a_long_path_and_escapes_control_characters(setup_test_app, caplog):
+    import time
+    caplog.set_level(logging.INFO, logger="penguwatch.http")
+    async with client() as ac:
+        start = time.perf_counter()
+        await ac.get("/" + "a" * 64_000)
+        assert time.perf_counter() - start < 1.0
+        await ac.get("/api/x%0A2026-11-27 12:00:00,000 [ERROR] penguwatch.security [-]: FORGED%0D%1b[31m")
+    lines = [r.getMessage() for r in caplog.records if r.name == "penguwatch.http"]
+    long_line = next(m for m in lines if "aaaa" in m)
+    assert len(long_line) < 300 and "[cut]" in long_line
+    forged = next(m for m in lines if "FORGED" in m)
+    assert "\n" not in forged and "\r" not in forged and "\x1b" not in forged
+    assert "\\x0a2026-11-27" in forged and "\\x0d" in forged and "\\x1b" in forged
+    out = JsonFormatter().format(next(r for r in caplog.records if "FORGED" in r.getMessage()))
+    assert "\\\\x0a" in out  # escaped by us, then JSON-encoded: no raw newline either way

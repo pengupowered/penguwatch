@@ -195,6 +195,8 @@ function handleStep(step, previous) {
   }
   document.getElementById("pin-display-code").textContent = step.code || "";
   const link = document.getElementById("pin-verification-link");
+  // the link opens a page the owner logs in on: only an https address (the driver also limits the host)
+  if (!/^https:\/\//i.test(step.url || "")) step.url = null;
   const prefilled = Boolean(step.url && step.code && step.url.includes(step.code));
   link.hidden = !step.url;
   if (step.url) {

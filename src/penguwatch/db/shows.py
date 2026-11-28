@@ -1,17 +1,20 @@
 """Show queries for the repository."""
 
 import json
+from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, NamedTuple, Optional, Tuple
 import aiosqlite
+from homeguard.db import ReadSession
 
 from penguwatch.drivers.base import normal_ids
 from penguwatch.events import title_ref
 from penguwatch.config import member_number
 from penguwatch.models import Show, ShowStatus, Priority, MediaType
 from penguwatch.db._common import _utcnow
-from penguwatch.db.services import EFFECTIVELY_ACTIVE_SQL
-from penguwatch.ratings import BUILTIN_COLUMNS
-from penguwatch.db.titles import SEARCH_SOURCE_COLUMNS, refresh_search_text, search_clause
+from penguwatch import clock
+from penguwatch.release import FIRST_EPISODE_AT_SQL, FIRST_EPISODE_SQL, out_first_sql, out_sql
+from penguwatch.db.showquery import ShowQuery, current_members_sql, order_by, where
+from penguwatch.db.titles import SEARCH_SOURCE_COLUMNS, refresh_search_text
 from penguwatch.textsearch import clean_alt_titles, clean_en_title
 
 # Columns the sync engine / API may write through update_show_fields(). The key "ids" adds or replaces external ids
@@ -20,9 +23,10 @@ UPDATABLE_SHOW_COLUMNS = {
     "media_type", "title", "year", "poster", "banner",
     "overview", "genres_json", "network", "service_id", "service_manual", "status", "priority",
     "simkl_rating", "imdb_rating", "imdb_votes", "user_rating", "total_episodes", "watched_episodes",
-    "aired_episodes", "runtime_minutes", "next_episode_air_date", "next_episode_season",
+    "aired_episodes", "runtime_minutes", "next_episode_air_date", "next_episode_air_at", "next_episode_season",
     "next_episode_number", "next_episode_title", "is_ended", "last_watched", "next_to_watch", "notes",
     "last_watched_at", "episodes_synced_at", "enriched_at", "sequels_json", "en_title", "alt_titles_json",
+    "released_on", "imdb_rating_source", "simkl_votes",
 }
 
 
@@ -90,12 +94,16 @@ SHOW_WRITE_COLUMNS: Tuple[ShowColumn, ...] = (
     _col("simkl_rating", update_sql=_KEEP_IF_NULL),
     _col("imdb_rating", update_sql=_KEEP_IF_NULL),
     _col("imdb_votes", update_sql=_KEEP_IF_NULL),
+    _col("imdb_rating_source", update_sql=_KEEP_IF_NULL),
+    _col("simkl_votes", update_sql=_KEEP_IF_NULL),
+    _col("released_on", update_sql=_KEEP_IF_NULL),
     _col("user_rating", update_sql=_KEEP_IF_NULL),
     _col("total_episodes", update_sql=_KEEP_IF_ZERO),
     _col("watched_episodes", update_sql=_ALWAYS),
     _col("aired_episodes", update_sql=_KEEP_IF_ZERO),
     _col("runtime_minutes", update_sql=_KEEP_IF_NULL),
     _col("next_episode_air_date", update_sql=_KEEP_IF_NULL),
+    _col("next_episode_air_at", update_sql=_KEEP_IF_NULL),
     _col("next_episode_season", update_sql=_KEEP_IF_NULL),
     _col("next_episode_number", update_sql=_KEEP_IF_NULL),
     _col("next_episode_title", update_sql=_KEEP_IF_NULL),
@@ -204,6 +212,29 @@ async def write_title_ids_tx(db, show_id: int, ids: Dict[str, Any]) -> None:
             "ON CONFLICT(show_id, provider) DO UPDATE SET external_id = excluded.external_id", rows)
 
 
+# What a parsed title's fields-set is (the build gives every field; these are the ones the validated build marks set)
+_TRUSTED_FIELDS_SET = frozenset(Show.model_fields) - {"interest_score", "interest_reasons"}
+
+
+@dataclass
+class UpkeepTitle:
+    """What the background upkeep decides on (sync/enrich.py): a title without parsing it whole. `ids` holds only the
+    catalogue providers' ids (all that `catalog_for` looks at); `is_released` is Show.is_released, worked out in SQL."""
+
+    id: int
+    title: str
+    media_type: MediaType
+    status: ShowStatus
+    is_ended: bool
+    is_released: bool
+    released_on: Optional[str]
+    enriched_at: Optional[str]
+    episodes_synced_at: Optional[str]
+    next_episode_air_at: Optional[str]
+    next_episode_air_date: Optional[str]
+    ids: Dict[str, Any] = field(default_factory=dict)
+
+
 class ShowsMixin:
     # --- Shows Operations ---
 
@@ -218,7 +249,7 @@ class ShowsMixin:
     def set_household_members(self, member_ids: Iterable[str]) -> None:
         """The current members (in order); cached parses made with the previous ones are dropped."""
         self.household_members = tuple(member_ids)
-        self._derived.clear()
+        self.drop_derived()
 
     def first_member(self) -> str:
         return self.household_members[0] if self.household_members else "person1"
@@ -262,15 +293,14 @@ class ShowsMixin:
 
     def _current_member_sql(self) -> Tuple[str, List[Any]]:
         """(" AND h.member_id IN (...)" restricting to the current members, its params); empty when none are known."""
-        if self.household_members is None:
-            return "", []
-        return f" AND h.member_id IN ({', '.join('?' for _ in self.household_members)})", list(self.household_members)
+        return current_members_sql(self.household_members)
 
     def _row_to_show(self, r: aiosqlite.Row, ids: Optional[Dict[str, Any]] = None, trusted: bool = False,
-                     household: Optional[Iterable[str]] = None) -> Show:
+                     household: Optional[Iterable[str]] = None, ratings: Optional[Dict[str, Any]] = None) -> Show:
         """The stored title as a Show. `trusted` skips pydantic's validation (the cached whole-library parse, where
         every value is a stored, already validated one and the enums are converted below); the ids are normalised
-        first, as the model's validator would. `household`: its stored member ids (household_tx)."""
+        first, as the model's validator would. `household`: its stored member ids (household_tx). `ratings`: its
+        custom-source values (trusted parse only; others set .ratings after)."""
         keys = set(r.keys())
 
         def col(name, default=None):
@@ -282,8 +312,7 @@ class ShowsMixin:
             media_type = MediaType(media_raw)
         except ValueError:
             media_type = MediaType.SHOW
-        build = Show.model_construct if trusted else Show
-        return build(
+        values = dict(
             id=r["id"],
             ids=normal_ids(ids) if trusted else (ids or {}),
             media_type=media_type,
@@ -304,12 +333,18 @@ class ShowsMixin:
             simkl_rating=r["simkl_rating"],
             imdb_rating=r["imdb_rating"],
             imdb_votes=r["imdb_votes"],
+            imdb_rating_source=col("imdb_rating_source"),
+            simkl_votes=col("simkl_votes"),
+            released_on=col("released_on"),
+            first_episode_on=col("first_episode_on"),
+            first_episode_at=col("first_episode_at"),
             user_rating=r["user_rating"],
             total_episodes=r["total_episodes"] or 0,
             watched_episodes=r["watched_episodes"] or 0,
             aired_episodes=r["aired_episodes"] or 0,
             runtime_minutes=r["runtime_minutes"] or 45,
             next_episode_air_date=r["next_episode_air_date"],
+            next_episode_air_at=col("next_episode_air_at"),
             next_episode_season=r["next_episode_season"],
             next_episode_number=r["next_episode_number"],
             next_episode_title=r["next_episode_title"],
@@ -324,136 +359,174 @@ class ShowsMixin:
             created_at=r["created_at"],
             updated_at=r["updated_at"],
         )
+        if not trusted:
+            return Show(**values)
+        # Every field given, so pydantic calls (and inspects) no default factory; the fields marked set are those of
+        # the validated build plus the ratings (which its callers assign after)
+        return Show.model_construct(set(_TRUSTED_FIELDS_SET), ratings=ratings or {}, interest_score=None,
+                                    interest_reasons=None, **values)
 
-    async def get_shows(
-        self,
-        service_id: Optional[str] = None,
-        only_active_services: bool = False,
-        status: Optional[ShowStatus] = None,
-        priority: Optional[Priority] = None,
-        members: Iterable[str] = (),  # titles any of these member ids want
-        shared: Optional[bool] = None,  # True: two or more (current) people want it; False: one person alone
-        search_query: Optional[str] = None,
-        sort_by: str = "priority",  # priority, <built-in source id>, title, next_air, recent, my_rating, rating:<source id>
-        media_type: Optional[MediaType] = None,
-        min_ratings: Iterable[Tuple[str, float]] = (),  # (source id, lowest value): titles rated at least that
-    ) -> List[Show]:
+    async def get_shows(self, query: Optional[ShowQuery] = None, **filters: Any) -> List[Show]:
+        """The titles `query` selects, in its order (paging is not done here: `ShowQuery.after_query`). Callers may
+        give the fields of `ShowQuery` as keywords instead (`get_shows(status=..., released=True)`)."""
+        q = query or ShowQuery(**filters)
+        await self._check_rating_sources(q.rating_sources)
+        today = clock.today()
+        w = where(q, today, self.household_members)
+        order, order_params = order_by(q, today, clock.utc_now())
+        query_sql = "SELECT s.* FROM shows s" + w.sql() + order
+        params = [*w.params, *order_params]
+
+        # Building Show models is most of the cost (~0.1 ms a row), so the parsed library is kept (per title: a write
+        # marks only the titles it changed, see DatabaseRepository.write): the query only picks ids and order, and each
+        # caller gets copies. The parse and the query run on the cache's own connection, one statement after another,
+        # so each sees every commit made before it (see _cache_connection).
+        async with self._shows_lock:
+            conn = await self._cache_connection()
+            by_id = await self._refresh_parsed(conn)
+            epoch = self._shows_epoch
+            ids = [r[0] for r in await (await conn.execute(query_sql.replace("SELECT s.*", "SELECT s.id", 1), params)).fetchall()]
+            if (by_id is not None and by_id is self._shows and epoch == self._shows_epoch
+                    and all(i in by_id and i not in self._stale and i not in self._committing for i in ids)):
+                picked = [by_id[i] for i in ids]
+            else:  # a write landed meanwhile: parse this result directly
+                rows = await (await conn.execute(query_sql.replace(
+                    "SELECT s.*", f"SELECT s.*, {FIRST_EPISODE_SQL} AS first_episode_on, "
+                    f"{FIRST_EPISODE_AT_SQL} AS first_episode_at", 1), params)).fetchall()
+                found = [r["id"] for r in rows]
+                all_ids = await title_ids_tx(conn, found)
+                people = await household_tx(conn, found)
+                ratings = await self._title_ratings_of(found, conn)
+                return [self._row_to_show(r, all_ids.get(r["id"]), trusted=True, household=people.get(r["id"]),
+                                          ratings=ratings.get(r["id"])) for r in rows]
+        return [show.model_copy() for show in picked]
+
+    async def _cache_connection(self):
+        """The parsed library's own read-only connection, used only under _shows_lock, so its statements never overlap:
+        each one starts a fresh read and sees every commit made before it. (On the shared read connection a statement
+        that starts while another request's is still being read shares that one's snapshot, which can predate a commit
+        that has finished: a title read then would be kept stale.) It is used through homeguard's ReadSession: each
+        statement is executed, read and closed in ONE call on the connection's thread, so a request cancelled while its
+        statement runs cannot leave a half-read cursor whose snapshot the next statement would share. An in-memory
+        database has only its one connection."""
+        shared = await self.read_connection()  # (raises once the database is closed)
+        if self._database.in_memory:
+            return shared
+        if self._cache_conn is None:
+            conn = await aiosqlite.connect(self.db_path, uri=self.db_path.startswith("file:"))
+            try:
+                await conn.execute("PRAGMA query_only=ON")
+            except BaseException:
+                await conn.close()
+                raise
+            conn.row_factory = aiosqlite.Row
+            self._cache_conn = conn
+        return ReadSession(self._cache_conn)
+
+    async def _parsed_shows(self) -> Optional[Dict[int, Show]]:
+        """The parsed library, brought up to date (see _refresh_parsed)."""
+        async with self._shows_lock:
+            return await self._refresh_parsed(await self._cache_connection())
+
+    async def _refresh_parsed(self, conn) -> Optional[Dict[int, Show]]:
+        """Under _shows_lock: the parsed library, brought up to date: parsed whole when there is none, else only the
+        stale titles are read again (concurrent readers wait for it instead of parsing too). None when the whole library
+        was dropped while it was being parsed (the caller reads its result directly)."""
+        if self._shows is None:
+            epoch = self._shows_epoch
+            self._stale.clear()  # all of it is read now; a write from here on marks its titles again
+            parsed = await self._parse_all_shows(conn)
+            if epoch == self._shows_epoch:
+                self._shows = parsed
+                self._stale |= self._committing  # possibly read before that commit landed
+        elif self._stale:
+            epoch = self._shows_epoch
+            ids = set(self._stale)
+            self._stale.clear()
+            try:
+                fresh = await self._parse_shows(ids, conn)
+            except BaseException:
+                self._stale |= ids
+                raise
+            if epoch == self._shows_epoch and self._shows is not None:
+                for show_id in ids:
+                    if show_id in fresh:
+                        self._shows[show_id] = fresh[show_id]
+                    else:
+                        self._shows.pop(show_id, None)  # removed
+                self._stale |= ids & self._committing
+        return self._shows
+
+    async def _parse_all_shows(self, db=None) -> Dict[int, Show]:
+        """Every title parsed (unvalidated: stored values), on `db` (default: the shared read connection)."""
+        db = db or await self.read_connection()
+        rows = await (await db.execute(
+            f"SELECT s.*, {FIRST_EPISODE_SQL} AS first_episode_on, {FIRST_EPISODE_AT_SQL} AS first_episode_at "
+            "FROM shows s")).fetchall()
+        ratings = await self._all_title_ratings(db)
+        all_ids = await title_ids_tx(db)
+        people = await household_tx(db)
+        return {r["id"]: self._row_to_show(r, all_ids.get(r["id"]), trusted=True, household=people.get(r["id"]),
+                                           ratings=ratings.get(r["id"]))
+                for r in rows}
+
+    async def _parse_shows(self, show_ids: Iterable[int], db=None) -> Dict[int, Show]:
+        """The parsed titles of these ids (those that exist), as _parse_all_shows builds them."""
+        db = db or await self.read_connection()
+        ids = list(dict.fromkeys(show_ids))
+        rows = []
+        for start in range(0, len(ids), _MAX_IN_PARAMS):
+            chunk = ids[start:start + _MAX_IN_PARAMS]
+            rows.extend(await (await db.execute(
+                f"SELECT s.*, {FIRST_EPISODE_SQL} AS first_episode_on, {FIRST_EPISODE_AT_SQL} AS first_episode_at "
+                f"FROM shows s WHERE s.id IN ({', '.join('?' for _ in chunk)})", chunk)).fetchall())
+        found = [r["id"] for r in rows]
+        all_ids = await title_ids_tx(db, found)
+        people = await household_tx(db, found)
+        ratings = await self._title_ratings_of(found, db)
+        return {r["id"]: self._row_to_show(r, all_ids.get(r["id"]), trusted=True, household=people.get(r["id"]),
+                                           ratings=ratings.get(r["id"]))
+                for r in rows}
+
+    async def upkeep_titles(self, providers: Iterable[str]) -> List[UpkeepTitle]:
+        """Every title as the upkeep sees it, in the library's default order (get_shows()), with its ids of
+        `providers` (the catalogues'). One query for the titles and one for those ids; no Show is built."""
         db = await self.read_connection()
-        query = "SELECT s.* FROM shows s"
-        conditions = []
-        params: List[Any] = []
-
-        if only_active_services:
-            query += " JOIN services svc ON s.service_id = svc.id"
-            conditions.append(EFFECTIVELY_ACTIVE_SQL)
-        elif service_id:
-            if service_id in ("unassigned", "none"):
-                conditions.append("s.service_id IS NULL")
-            else:
-                conditions.append("s.service_id = ?")
-                params.append(service_id)
-
-        if status:
-            conditions.append("s.status = ?")
-            params.append(status.value)
-        if priority:
-            conditions.append("s.priority = ?")
-            params.append(priority.value)
-        members = list(dict.fromkeys(members or ()))
-        if members:
-            only, only_params = self._current_member_sql()
-            conditions.append(f"EXISTS (SELECT 1 FROM show_household h WHERE h.show_id = s.id AND h.member_id IN "
-                              f"({', '.join('?' for _ in members)}){only})")
-            params.extend(members + only_params)
-        if shared is not None:
-            only, only_params = self._current_member_sql()
-            conditions.append(f"(SELECT COUNT(*) FROM show_household h WHERE h.show_id = s.id{only}) "
-                              + (">= 2" if shared else "<= 1"))
-            params.extend(only_params)
-        if media_type:
-            conditions.append("COALESCE(s.media_type, 'show') = ?")
-            params.append(media_type.value)
-        if search_query:
-            clause, clause_params = search_clause(search_query)
-            conditions.append(clause)
-            params.extend(clause_params)
-
-        min_ratings = list(min_ratings)
-        rating_sort = sort_by[len("rating:"):] if sort_by.startswith("rating:") else None
-        await self._check_rating_sources([s for s, _ in min_ratings] + ([rating_sort] if rating_sort else []))
-        for source, lowest in min_ratings:
-            if source in BUILTIN_COLUMNS:
-                conditions.append(f"s.{BUILTIN_COLUMNS[source]} >= ?")  # column names come from BUILTIN_COLUMNS only
-                params.append(lowest)
-            else:
-                conditions.append(
-                    "EXISTS (SELECT 1 FROM title_ratings r WHERE r.show_id = s.id AND r.source_id = ? AND r.value >= ?)")
-                params.extend([source, lowest])
-
-        if conditions:
-            query += " WHERE " + " AND ".join(conditions)
-
-        if rating_sort:
-            if rating_sort in BUILTIN_COLUMNS:
-                query += f" ORDER BY s.{BUILTIN_COLUMNS[rating_sort]} DESC NULLS LAST, s.title ASC"
-            else:
-                query += (" ORDER BY (SELECT r.value FROM title_ratings r WHERE r.show_id = s.id AND r.source_id = ?)"
-                          " DESC NULLS LAST, s.title ASC")
-                params.append(rating_sort)
-        elif sort_by in BUILTIN_COLUMNS:
-            # a built-in source, then the built-in sources listed after it break ties (column names: BUILTIN_COLUMNS)
-            columns = list(BUILTIN_COLUMNS.values())
-            order = columns[columns.index(BUILTIN_COLUMNS[sort_by]):]
-            query += " ORDER BY " + ", ".join(f"s.{c} DESC NULLS LAST" for c in order) + ", s.title ASC"
-        elif sort_by == "my_rating":
-            query += " ORDER BY s.user_rating DESC NULLS LAST, s.imdb_rating DESC NULLS LAST, s.title ASC"
-        elif sort_by == "title":
-            query += " ORDER BY s.title ASC"
-        elif sort_by == "next_air":
-            query += " ORDER BY s.next_episode_air_date ASC NULLS LAST, s.title ASC"
-        elif sort_by == "recent":
-            query += " ORDER BY s.last_watched_at DESC NULLS LAST, s.updated_at DESC"
-        else:
-            query += """
-            ORDER BY
-                CASE s.priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
-                s.imdb_rating DESC NULLS LAST,
-                s.title ASC
-            """
-
-        # Building validated Show models is most of the cost (~75 us a row, ~60 ms for the library), so the parsed
-        # library is reused until the next write: the query only picks ids and order, and each caller gets copies.
-        version = self._data_version
-        by_id = await self.derived("shows_by_id", self._parse_all_shows)
-        cursor = await db.execute(query.replace("SELECT s.*", "SELECT s.id", 1), params)
-        ids = [r[0] for r in await cursor.fetchall()]
-        if self._data_version == version and all(i in by_id for i in ids):
-            return [by_id[i].model_copy() for i in ids]
-        cursor = await db.execute(query, params)  # a write landed meanwhile: parse this result directly
+        today, now = clock.today(), clock.utc_now()
+        out, out_params = out_sql(today, now=now)
+        out_first, first_params = out_first_sql(today, now=now)
+        cursor = await db.execute(
+            "SELECT s.id, s.title, s.media_type, s.status, s.is_ended, s.released_on, s.enriched_at, "
+            f"s.episodes_synced_at, s.next_episode_air_at, s.next_episode_air_date, COALESCE({out}, 0) AS is_out "
+            "FROM shows s ORDER BY CASE s.priority WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, "
+            f"{out_first}, s.imdb_rating DESC NULLS LAST, s.title ASC", [*out_params, *first_params])
         rows = await cursor.fetchall()
-        all_ids = await title_ids_tx(db)
-        people = await household_tx(db)
-        shows = [self._row_to_show(r, all_ids.get(r["id"]), household=people.get(r["id"])) for r in rows]
-        ratings = await self._all_title_ratings()
-        for show in shows:
-            show.ratings = ratings.get(show.id, {})
-        return shows
-
-    async def _parse_all_shows(self) -> Dict[int, Show]:
-        db = await self.read_connection()
-        cursor = await db.execute("SELECT * FROM shows")
-        ratings = await self._all_title_ratings()
-        all_ids = await title_ids_tx(db)
-        people = await household_tx(db)
-        parsed = {r["id"]: self._row_to_show(r, all_ids.get(r["id"]), trusted=True, household=people.get(r["id"]))
-                  for r in await cursor.fetchall()}
-        for show_id, show in parsed.items():
-            show.ratings = ratings.get(show_id, {})
-        return parsed
+        wanted = sorted({p.strip().lower() for p in providers if p})
+        raw: Dict[int, Dict[str, Any]] = {}
+        if wanted:
+            for r in await (await db.execute(
+                    "SELECT show_id, provider, external_id FROM title_ids WHERE lower(trim(provider)) IN "
+                    f"({', '.join('?' for _ in wanted)})", wanted)).fetchall():
+                raw.setdefault(r[0], {})[r[1]] = r[2]
+        titles = []
+        for r in rows:
+            try:
+                media_type = MediaType(r["media_type"] or "show")
+            except ValueError:
+                media_type = MediaType.SHOW
+            titles.append(UpkeepTitle(
+                id=r["id"], title=r["title"], media_type=media_type,
+                status=ShowStatus(r["status"]) if r["status"] else ShowStatus.PLANTOWATCH,
+                is_ended=bool(r["is_ended"]), is_released=bool(r["is_out"]), released_on=r["released_on"],
+                enriched_at=r["enriched_at"], episodes_synced_at=r["episodes_synced_at"],
+                next_episode_air_at=r["next_episode_air_at"], next_episode_air_date=r["next_episode_air_date"],
+                ids=normal_ids(raw.get(r["id"]))))
+        return titles
 
     async def get_show_by_id(self, show_id: int) -> Optional[Show]:
         db = await self.read_connection()
-        cursor = await db.execute("SELECT * FROM shows WHERE id = ?", (show_id,))
+        cursor = await db.execute(
+            f"SELECT s.*, {FIRST_EPISODE_SQL} AS first_episode_on, {FIRST_EPISODE_AT_SQL} AS first_episode_at FROM shows s WHERE s.id = ?", (show_id,))
         row = await cursor.fetchone()
         if not row:
             return None
@@ -486,7 +559,8 @@ class ShowsMixin:
 
     async def _show_by_id_tx(self, db: aiosqlite.Connection, show_id: int) -> Optional[Show]:
         """get_show_by_id on the write transaction's own connection (sees the rows it has written)."""
-        cursor = await db.execute("SELECT * FROM shows WHERE id = ?", (show_id,))
+        cursor = await db.execute(
+            f"SELECT s.*, {FIRST_EPISODE_SQL} AS first_episode_on, {FIRST_EPISODE_AT_SQL} AS first_episode_at FROM shows s WHERE s.id = ?", (show_id,))
         row = await cursor.fetchone()
         if not row:
             return None

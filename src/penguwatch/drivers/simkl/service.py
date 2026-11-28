@@ -8,18 +8,25 @@
 - SimklDiscovery (discovery): trending lists and "users also watched" / "similar" recommendations.
 """
 
+import json
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, AsyncIterator, Dict, Hashable, List, Mapping, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
 
+from penguwatch import clock, telemetry
 from penguwatch.drivers.base import (
-    ConnectStep, DriverStatus, Episode, LibraryEntry, PullBatch, PullPlan, RelatedTitle, ScheduledEpisode, SyncChange,
-    SyncError, SyncOp, Title, normal_ids, state_key,
+    SYNC_TRIGGER, ConnectStep, DriverStatus, Episode, LibraryEntry, PullBatch, PullPlan, RelatedTitle, ScheduledEpisode,
+    SyncChange, SyncError, SyncOp, Title, normal_ids, state_key,
 )
 from penguwatch.drivers.simkl import auth, mapper, payloads
+from penguwatch.drivers.sync_options import SyncPacing
+from penguwatch.drivers.guard import MB, fmt_limit
 from penguwatch.drivers.simkl.client import (
-    DEFAULT_TTL, RENEW_MARGIN, SEARCH_LIMIT, SimklAuthError, SimklClient, SimklError, SimklScopeError, extract_simkl_id,
+    DEFAULT_TTL, RENEW_MARGIN, REPLY_GROUPS, SEARCH_LIMIT, SETTINGS_PATH, SimklAuthError, SimklClient, SimklError,
+    SimklReplyTooLarge, SimklScopeError, extract_simkl_id,
 )
 from penguwatch.drivers.simkl.mapper import DETAIL_MEDIA, MEDIA_OF, READ_ONLY_MSG, STATUS_BUCKETS, SYNC_TYPE_INFO
 from penguwatch.models import MediaType
@@ -34,8 +41,23 @@ KEY_ACCESS = state_key(NAME, "access_token")
 KEY_REFRESH = state_key(NAME, "refresh_token")
 KEY_CURSOR = state_key(NAME, "cursor")
 KEY_LAST_ERROR = state_key(NAME, "last_error")
+# {call: {"at": ISO time, "limit_bytes": n}} for the calls whose reply was over the limit: not asked again for
+# TOO_LARGE_SKIP unless the limit changed or a person pressed Sync now
+KEY_TOO_LARGE = state_key(NAME, "too_large")
+TOO_LARGE_SKIP = timedelta(hours=24)
 SEARCH_KINDS = {"show": "tv", "anime": "anime", "movie": "movie"}
 KIND_MEDIA = {"tv": "show", "anime": "anime", "movie": "movie"}
+
+
+def _within(stamp: Any, span: timedelta) -> bool:
+    """Whether the ISO time `stamp` is less than `span` ago (False for anything unreadable)."""
+    try:
+        then = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=timezone.utc)
+    return timedelta(0) <= clock.utc_now() - then < span  # a stamp in the future (a clock that was wrong) is not fresh
 
 
 def _is_transient(e: Exception) -> bool:
@@ -75,6 +97,9 @@ class SimklService:
         self.client = client
         self.repository = repository
         self.options = options
+        # live: read from the options object at every call (the settings manager updates it in place)
+        if client is not None:  # (a few tests build the service around no client)
+            client.reply_limit = lambda group: getattr(options, REPLY_GROUPS[group][0]) * MB
         self.user_cache: Tuple[Any, Any] = (None, None)
         self.library = SimklLibrary(self)
         self.catalog = SimklCatalog(self)
@@ -126,7 +151,7 @@ class SimklService:
             raise SyncError("auth", _auth_message(e)) from e
 
 
-class SimklLibrary:
+class SimklLibrary(SyncPacing):
     """library_sync: the account's watchlist, history and ratings."""
 
     name = NAME
@@ -136,10 +161,7 @@ class SimklLibrary:
 
     def __init__(self, service: SimklService):
         self.service = service
-        options = service.options
-        self.pull_interval_minutes = options.auto_sync_interval_minutes
-        self.idle_pull_interval_minutes = options.idle_sync_interval_minutes
-        self.idle_after_hours = options.idle_after_hours
+        self.apply_sync_options(service.options)
 
     @property
     def client(self) -> SimklClient:
@@ -148,6 +170,11 @@ class SimklLibrary:
     @property
     def repository(self):
         return self.service.repository
+
+    @property
+    def sync_options(self):
+        """The live options object: the pace is read from it on every use."""
+        return self.service.options
 
     # --- login ----------------------------------------------------------------------------------------------------
 
@@ -210,7 +237,8 @@ class SimklLibrary:
                 return ConnectStep(kind="error", message=f"Failed to get PIN: {e}")
             return ConnectStep(
                 kind="code", code=data.get("user_code"),
-                url=data.get("verification_uri_complete") or data.get("verification_uri") or data.get("verification_url"),
+                url=next((u for u in (safe_login_url(data.get(k)) for k in
+                                      ("verification_uri_complete", "verification_uri", "verification_url")) if u), None),
                 interval=data.get("interval"), expires_in=data.get("expires_in"),
                 state={k: data.get(k) for k in ("user_code", "device_code", "auth_type") if data.get(k) is not None})
         try:
@@ -261,7 +289,7 @@ class SimklLibrary:
         async with client.login_change_lock():  # no renewal of the old login may be saved after the deletes
             client.set_tokens(None, None, None)
             for key in (KEY_ACCESS, KEY_REFRESH, KEY_CURSOR, auth.KEY_EXPIRES, auth.KEY_RENEWED, auth.KEY_STATE,
-                        auth.KEY_MSG, auth.KEY_SOFT):
+                        auth.KEY_MSG, auth.KEY_SOFT, KEY_TOO_LARGE):
                 await repo.delete_state(key)
         self.service.user_cache = (None, None)
 
@@ -289,28 +317,107 @@ class SimklLibrary:
         return SyncChange(kind="entry", media_type=media_type.value, ids={NAME: sid},
                           entry=mapper.parse_entry(item, media_type=media_type), native=item)
 
-    async def _fetch_type(self, media: str, date_from: Optional[str] = None) -> List[Dict[str, Any]]:
-        client = self.client
+    # --- replies over the limit -------------------------------------------------------------------------------------
+
+    async def _remembered(self, call: str, group: str, what: str, make_call):
+        """`await make_call()` (a client call), unless this call's reply was over its limit within the last 24 hours
+        under the same limit: then the same SimklReplyTooLarge is raised at once, without asking SIMKL again. A person's
+        Sync now always asks again. A reply over the limit is remembered; one that fits forgets the call."""
+        repo, client = self.repository, self.client
         try:
-            data = await self.service._call(client.get_all_items(media, date_from=date_from, extended="full"))
-            return data.get(media) or []
-        except SimklError as e:
-            if e.status_code == 400 and "max_items" in e.message:
-                # Very large library: fetch one status at a time
-                items: List[Dict[str, Any]] = []
-                for status in STATUS_BUCKETS:
-                    if media == "movies" and status in ("watching", "hold"):
-                        continue
-                    data = await self.service._call(
-                        client.get_all_items(media, status=status, date_from=date_from, extended="full"))
-                    items.extend(data.get(media) or [])
-                return items
+            known = json.loads(await repo.get_state(KEY_TOO_LARGE) or "{}")
+        except ValueError:
+            known = {}
+        entry = known.get(call) if isinstance(known, dict) else None
+        if isinstance(known, dict) and isinstance(entry, dict) and SYNC_TRIGGER.get() not in ("manual", "login"):
+            fresh = _within(entry.get("at"), TOO_LARGE_SKIP)
+            if fresh and entry.get("limit_bytes") == client.reply_limit(group):
+                error = SimklReplyTooLarge(group, entry["limit_bytes"], what)
+                telemetry.reply_too_large(error)  # a restart forgets the System tab's list: it is filled again from here
+                raise error
+        try:
+            result = await make_call()
+        except SimklReplyTooLarge as e:
+            known = known if isinstance(known, dict) else {}
+            known[call] = {"at": clock.utc_now().isoformat(), "limit_bytes": e.limit_bytes}
+            await repo.set_state(KEY_TOO_LARGE, json.dumps(known))
             raise
+        if isinstance(known, dict) and call in known:
+            del known[call]
+            if known:
+                await repo.set_state(KEY_TOO_LARGE, json.dumps(known))
+            else:
+                await repo.delete_state(KEY_TOO_LARGE)
+        return result
+
+    async def _forget(self, prefix: str) -> None:
+        """Drops the remembered refusals of the calls whose name starts with `prefix`."""
+        try:
+            known = json.loads(await self.repository.get_state(KEY_TOO_LARGE) or "{}")
+        except ValueError:
+            return
+        if isinstance(known, dict) and any(k.startswith(prefix) for k in known):
+            known = {k: v for k, v in known.items() if not k.startswith(prefix)}
+            if known:
+                await self.repository.set_state(KEY_TOO_LARGE, json.dumps(known))
+            else:
+                await self.repository.delete_state(KEY_TOO_LARGE)
+
+    async def _fetch_type(self, media: str, date_from: Optional[str] = None) -> List[Dict[str, Any]]:
+        """One media type's list. The whole list first; one status at a time when SIMKL says it has too many items
+        (400 max_items) or the reply is over the library limit. A status that is still over the limit raises
+        SimklReplyTooLarge: the caller must then treat the type as not read (never as empty)."""
+        client = self.client
+        delta = " (changes only)" if date_from else ""
+        call = f"library:{media}{':delta' if date_from else ''}"
+
+        async def one(status: Optional[str]) -> List[Dict[str, Any]]:
+            what = f"library list of {media}" + (f", status {status}" if status else "") + delta
+            data = await self._remembered(
+                call + (f":{status}" if status else ""), "library", what,
+                lambda: self.service._call(client.get_all_items(media, status=status, date_from=date_from,
+                                                                extended="full")))
+            return data.get(media) or []
+
+        try:
+            whole = await one(None)
+            await self._forget(f"{call}:")  # the whole list fits again: its statuses are no longer a way round
+            for status in STATUS_BUCKETS:
+                telemetry.reply_fine(f"SIMKL:library list of {media}, status {status}{delta}")
+            return whole
+        except SimklError as e:
+            if not (isinstance(e, SimklReplyTooLarge) or (e.status_code == 400 and "max_items" in e.message)):
+                raise
+        # Very large library: fetch one status at a time
+        items: List[Dict[str, Any]] = []
+        for status in STATUS_BUCKETS:
+            if media == "movies" and status in ("watching", "hold"):
+                continue
+            items.extend(await one(status))
+        return items
 
     async def _remote_ids(self, media: str) -> frozenset:
-        data = await self.service._call(self.client.get_all_items(
-            media, extended="simkl_ids_only", episode_watched_at=False, next_watch_info=False))
+        data = await self._remembered(
+            f"ids:{media}", "library", f"list of the {media} ids",
+            lambda: self.service._call(self.client.get_all_items(
+                media, extended="simkl_ids_only", episode_watched_at=False, next_watch_info=False)))
         return frozenset(sid for sid in (extract_simkl_id(mapper.item_obj(i)) for i in data.get(media) or []) if sid)
+
+    @staticmethod
+    def _too_large_error(failures: List[Tuple[str, SimklReplyTooLarge]]) -> SyncError:
+        """The sync error for the parts of the library SIMKL's reply was too large for: which list, the limit, that
+        nothing was changed for it, and what to do."""
+        parts = []
+        for media, e in failures[:3]:
+            outcome = {"library": f"the {media} library was not changed", "ratings": f"your {media} ratings were not changed"}[e.group]
+            if e.what.startswith("list of the"):
+                outcome = f"no {media} titles were removed"
+            parts.append(f"SIMKL's {e.what} is over the {fmt_limit(e.limit_bytes)} limit, so {outcome}.")
+        if len(failures) > 3:
+            parts.append(f"{len(failures) - 3} more lists were too large.")
+        labels = list(dict.fromkeys(f"'{e.setting_label}'" for _, e in failures))
+        parts.append(f"Raise {' and '.join(labels)} in {SETTINGS_PATH}, then press Sync now.")
+        return SyncError("too_large", " ".join(parts))
 
     @staticmethod
     def _list_moved(cur: Dict[str, Any], old: Dict[str, Any]) -> bool:
@@ -344,9 +451,17 @@ class SimklLibrary:
         return PullPlan(mode=mode, cursor=current, detail=plan)
 
     async def pull(self, plan: PullPlan, cursor: Any) -> AsyncIterator[PullBatch]:
+        """The parts of the library, one media type at a time. A type whose reply SIMKL sent too large is not read: it
+        yields nothing (no listing, so nothing counts as removed), the other types go on, and at the end a SyncError of
+        kind "too_large" names what was left (the engine applies what was read, keeps the cursor and says so)."""
+        failures: List[Tuple[str, SimklReplyTooLarge]] = []
         if plan.mode == "full":
             for media, media_type in plan.detail:
-                items = await self._fetch_type(media)
+                try:
+                    items = await self._fetch_type(media)
+                except SimklReplyTooLarge as e:
+                    failures.append((media, e))
+                    continue
                 keys = frozenset(sid for sid in (extract_simkl_id(mapper.item_obj(it)) for it in items) if sid)
                 yield PullBatch(media_type=media_type.value, changes=self._changes(items, media_type), listing=True,
                                 remote_keys=keys)
@@ -354,19 +469,35 @@ class SimklLibrary:
             date_from = cursor["all"]
             for media, media_type, cur, old in plan.detail:
                 if self._list_moved(cur, old):
-                    items = await self._fetch_type(media, date_from=date_from)
-                    yield PullBatch(media_type=media_type.value, changes=self._changes(items, media_type))
+                    try:
+                        items = await self._fetch_type(media, date_from=date_from)
+                    except SimklReplyTooLarge as e:
+                        failures.append((media, e))
+                    else:
+                        yield PullBatch(media_type=media_type.value, changes=self._changes(items, media_type))
                 if cur.get("rated_at") != old.get("rated_at"):
-                    data = await self.service._call(self.client.get_ratings(media, date_from=date_from))
-                    yield PullBatch(media_type=media_type.value, changes=[
-                        SyncChange(kind="rating", media_type=media_type.value, ids={NAME: sid},
-                                   rating=it.get("user_rating"), entry=mapper.parse_entry(it, media_type=media_type),
-                                   native=it)
-                        for it, sid in ((it, extract_simkl_id(mapper.item_obj(it))) for it in data.get(media) or [])
-                        if sid])
+                    try:
+                        data = await self._remembered(
+                            f"ratings:{media}", "ratings", f"ratings list of {media} (changes only)",
+                            lambda: self.service._call(self.client.get_ratings(media, date_from=date_from)))
+                    except SimklReplyTooLarge as e:
+                        failures.append((media, e))
+                    else:
+                        yield PullBatch(media_type=media_type.value, changes=[
+                            SyncChange(kind="rating", media_type=media_type.value, ids={NAME: sid},
+                                       rating=it.get("user_rating"), entry=mapper.parse_entry(it, media_type=media_type),
+                                       native=it)
+                            for it, sid in ((it, extract_simkl_id(mapper.item_obj(it))) for it in data.get(media) or [])
+                            if sid])
                 if cur.get("removed_from_list") != old.get("removed_from_list"):
-                    yield PullBatch(media_type=media_type.value, listing=True,
-                                    remote_keys=await self._remote_ids(media))
+                    try:
+                        keys = await self._remote_ids(media)
+                    except SimklReplyTooLarge as e:
+                        failures.append((media, e))  # no listing: nothing is removed
+                    else:
+                        yield PullBatch(media_type=media_type.value, listing=True, remote_keys=keys)
+        if failures:
+            raise self._too_large_error(failures)
 
     def _changes(self, items: List[Dict[str, Any]], media_type: MediaType) -> List[SyncChange]:
         return [c for c in (self._change(it, media_type) for it in items) if c is not None]
@@ -412,6 +543,22 @@ class SimklLibrary:
         return resp
 
 
+def safe_login_url(value: Any) -> Optional[str]:
+    """The device-login page link SIMKL sent, only when it is an https:// address on simkl.com (the page puts it in a
+    link the owner clicks and types a login into); None for anything else."""
+    if not isinstance(value, str) or len(value) > 500 or not value.isprintable():
+        return None
+    try:
+        parts = urlsplit(value.strip())
+        host = (parts.hostname or "").lower()
+        parts.port  # noqa: B018 - raises ValueError for a bad port
+    except ValueError:
+        return None
+    if parts.scheme != "https" or parts.username is not None or parts.password is not None:
+        return None
+    return value.strip() if host == "simkl.com" or host.endswith(".simkl.com") else None
+
+
 class SimklCatalog:
     """catalog: SIMKL's catalogue, by SIMKL id."""
 
@@ -427,7 +574,7 @@ class SimklCatalog:
     @staticmethod
     def parse_link(text: str) -> Optional[Tuple[str, int, str]]:
         """(NAME, id, media type) for a pasted link to a title on SIMKL; None for anything else."""
-        m = re.search(r"simkl\.com/(tv|anime|movies)/(\d+)", text, re.I)
+        m = re.search(r"simkl\.com/(tv|anime|movies)/(\d{1,12})(?!\d)", text, re.I)
         return (NAME, int(m.group(2)), {"tv": "show", "anime": "anime", "movies": "movie"}[m.group(1).lower()]) if m else None
 
     async def search(self, query: str, media_types: Sequence[str], limit: int = SEARCH_LIMIT,
@@ -464,6 +611,10 @@ class SimklCatalog:
         media = "anime" if media_type == "anime" else "tv"
         return mapper.parse_episodes(await self.service.client.get_episodes(media, ids[NAME]), media)
 
+    def episode_limit_bytes(self) -> int:
+        """The size limit an episode list is read under now (the engine compares it with the one a refusal was under)."""
+        return self.service.client.reply_limit("episodes")
+
     async def related(self, media_type: str, ids: Mapping[str, Any]) -> Optional[List[RelatedTitle]]:
         return mapper.extract_sequels(await self.service.client.get_details("anime", ids[NAME]))  # raising = failed
 
@@ -487,15 +638,29 @@ class SimklCatalog:
 
 
 class SimklSchedule:
-    """schedule: what airs soon, for the titles on the account's lists (and the airing lists)."""
+    """schedule: what airs in the next five weeks, from SIMKL's public calendar files (tv and anime): one conditional
+    request each (none within the file's max-age, a 304 when it has not changed), and every episode about to air for
+    every title SIMKL knows, with its moment. This replaces the airing lists and the account's calendars, which held
+    nothing the files lack and cost four requests per run."""
+
+    calendar_driven = True  # its entries cover every airing title: the engine may lengthen the polling of episode lists
 
     def __init__(self, service: SimklService):
         self.service = service
+        self.complete = False  # whether the last upcoming() read both files
 
     async def upcoming(self) -> List[ScheduledEpisode]:
         client = self.service.client
-        airing = (await client.get_airing_tv()) + (await client.get_airing_anime())
-        return mapper.schedule_entries(airing, await client.get_upcoming_calendar())
+        entries: List[ScheduledEpisode] = []
+        self.complete = True
+        for media in ("tv", "anime"):
+            try:
+                entries.extend(await client.get_calendar_file(
+                    media, lambda data, media=media: mapper.calendar_file_entries(data, media)))
+            except SimklError as e:
+                logger.debug(f"Calendar of {media} failed: {e}")
+                self.complete = False
+        return entries
 
 
 class SimklDiscovery:

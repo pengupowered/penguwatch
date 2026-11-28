@@ -274,6 +274,8 @@ def test_metrics_names_buckets_and_gauges_in_a_child_process():
         telemetry.record_sync_run("scheduled", 0.0, {"status": "success", "mode": "delta", "duration_s": 12.0,
                                                      "updated": 4})
         telemetry.LOOP_LAG.record(0.02)
+        from penguwatch.mcp import protocol
+        protocol._count("up_next", "ok")
         telemetry.worker_beat("pulled")
         telemetry._state["values"] = {"outbox": [(3, {"state": "failing"})], "titles": [(7, {"status": "watching"})]}
         out = {}
@@ -303,11 +305,16 @@ def test_metrics_names_buckets_and_gauges_in_a_child_process():
         assert point["count"] == 1 and point["first_bucket"] == 0, name
     assert got["penguwatch.sync.runs"][0]["attrs"] == {"trigger": "scheduled", "status": "success", "mode": "delta"}
     assert got["penguwatch.sync.changes"] == [{"attrs": {"direction": "pulled"}, "value": 4}]
+    assert got["penguwatch.mcp.calls"] == [{"attrs": {"tool": "up_next", "outcome": "ok"}, "value": 1}]
     assert got["penguwatch.worker.steps"] == [{"attrs": {"step": "pulled"}, "value": 1}]
     assert got["penguwatch.outbox.items"] == [{"attrs": {"state": "failing"}, "value": 3}]
     assert got["penguwatch.library.titles"] == [{"attrs": {"status": "watching"}, "value": 7}]
     assert got["penguwatch.sync.worker.age"][0]["value"] < 5
     assert got["penguwatch.process.memory"][0]["value"] > 1_000_000
+    # the container gauges: in a container with a cap both are there, without one the limit is absent (never 0)
+    if "penguwatch.container.memory.used" in got:
+        assert got["penguwatch.container.memory.used"][0]["value"] > 0
+    assert all(p["value"] > 0 for p in got.get("penguwatch.container.memory.limit", []))
     assert {p["attrs"]["level"] for p in got["penguwatch.log.records"]} == {"warning", "error", "critical"}
 
 

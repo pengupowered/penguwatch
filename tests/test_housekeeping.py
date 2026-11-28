@@ -12,14 +12,6 @@ from penguwatch.db.repository import DatabaseRepository
 from penguwatch.sync import worker
 
 
-@pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "house.db"))
-    await r.initialize([])
-    yield r
-    await r.close()
-
-
 @pytest.mark.asyncio
 async def test_housekeeping_drops_notified_markers_older_than_60_days(repo):
     now = clock.utc_now()
@@ -173,3 +165,16 @@ async def test_connecting_and_pasting_a_token_kick_the_worker(repo):
     assert sync.kick.is_set()
     for task in list(container.background):
         await task
+
+
+@pytest.mark.asyncio
+async def test_housekeeping_also_refreshes_the_planner_statistics(repo, monkeypatch):
+    seen = []
+    original = aiosqlite.Connection.execute
+
+    def spy(self, sql, *a, **k):
+        seen.append(str(sql).strip())
+        return original(self, sql, *a, **k)
+    monkeypatch.setattr(aiosqlite.Connection, "execute", spy)
+    await worker.housekeeping(repo)
+    assert "PRAGMA optimize" in seen

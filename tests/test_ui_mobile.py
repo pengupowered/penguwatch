@@ -36,8 +36,8 @@ async def test_more_sheet_is_a_modal_dialog_and_button_is_not_a_nav_tab():
     # every tab button has its full label and the short one the phone's bar shows; the Optimizer's is "Plan"
     plan = re.search(r'<button[^>]*data-tab="optimizer-tab"[^>]*>(.*?)</button>', html).group(1)
     assert '<span class="nav-full">Optimizer</span>' in plan and '<span class="nav-short" aria-hidden="true">Plan</span>' in plan
-    # the phone's bottom bar: the tabs marked for it (panel.json "bar") and More
-    assert re.findall(r'data-tab="(\w+)-tab"[^>]*data-bar', html) == ["upnext", "optimizer", "watchlist"]
+    # the phone's bottom bar: the tabs of display.phone_tabs (default: Up Next, Plan, Library) and More
+    assert re.findall(r'data-tab="(\w+)-tab"[^>]*data-bar="(\d)"', html) == [("upnext", "1"), ("optimizer", "2"), ("watchlist", "3")]
 
 
 def test_main_imports_mobile_module_and_it_has_no_inline_handlers():

@@ -30,6 +30,9 @@ FROM scratch AS wheel-prebuilt
 COPY dist/penguwatch-*.whl /
 
 FROM ${WHEEL_STAGE} AS wheel
+# One instruction, so this stage is a cacheable step: without it the stage commits a new, unreferenced image on every
+# build (scripts/lib-test-image.sh build_test_stages builds it first and the main build then takes it from the cache).
+LABEL org.opencontainers.image.title="penguwatch-wheel"
 
 # ---- runtime ----
 FROM ${PYTHON_IMAGE} AS runtime

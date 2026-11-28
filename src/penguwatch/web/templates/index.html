@@ -19,6 +19,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <meta name="theme-color" content="#0a0e13">
   <meta name="penguwatch-household" content="{{ household_json }}">
+  <meta name="penguwatch-timezone" content="{{ time_zone }}">
   <link rel="icon" href="/static/icons/favicon.svg" type="image/svg+xml">
   <link rel="alternate icon" href="/favicon.ico">
   <link rel="apple-touch-icon" href="/static/icons/app-180.png">
@@ -62,12 +63,12 @@
         </div>
       </nav>
     </div>
-    <!-- One tab per panel folder (static/panels/<id>/, found by penguwatch.ui). On phones the tabs marked "bar" make
+    <!-- One tab per panel folder (static/panels/<id>/, found by penguwatch.ui). On phones the tabs of display.phone_tabs (data-bar="<place>") make
          the bottom bar and the others are in the More sheet (js/mobile.js). -->
     <nav class="tabs" id="tabs" aria-label="Sections">
       <div class="tabs-inner" role="tablist" aria-label="Sections">
         {%- for panel in ui.panels %}
-        <button type="button" class="nav-btn" role="tab" id="tab-{{ panel.id }}" data-tab="{{ panel.tab }}" data-route="{{ panel.route }}"{% if panel.key %} data-key="{{ panel.key }}"{% endif %}{% if panel.bar %} data-bar{% endif %} aria-controls="{{ panel.tab }}" aria-selected="false" aria-label="{{ panel.title }}"><svg class="i" aria-hidden="true"><use href="#i-{{ panel.icon }}"/></svg><span class="nav-full">{{ panel.title }}</span><span class="nav-short" aria-hidden="true">{{ panel.short }}</span></button>
+        <button type="button" class="nav-btn" role="tab" id="tab-{{ panel.id }}" data-tab="{{ panel.tab }}" data-route="{{ panel.route }}"{% if panel.key %} data-key="{{ panel.key }}"{% endif %}{% if panel.route in phone_tabs %} data-bar="{{ phone_tabs.index(panel.route) + 1 }}"{% endif %} aria-controls="{{ panel.tab }}" aria-selected="false" aria-label="{{ panel.title }}"><svg class="i" aria-hidden="true"><use href="#i-{{ panel.icon }}"/></svg><span class="nav-full">{{ panel.title }}</span><span class="nav-short" aria-hidden="true">{{ panel.short }}</span></button>
         {%- endfor %}
       </div>
       <button type="button" class="nav-more" id="nav-more" aria-haspopup="dialog" aria-expanded="false" aria-controls="more-sheet"><svg class="i" aria-hidden="true"><use href="#i-menu"/></svg><span>More</span></button>

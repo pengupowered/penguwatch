@@ -5,6 +5,11 @@
 .sys-status-row { display: flex; flex-direction: row; flex-wrap: wrap; gap: var(--sp-3) var(--sp-6); padding: var(--sp-3) var(--sp-4); min-width: 0; }
 .sys-status { display: flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; font-size: var(--fs-sm); }
 .sys-status-lbl { color: var(--ink-3); font-size: var(--fs-sm); }
+.tile .sub:has(> .mem-sub) { display: flex; }
+.mem-sub { display: flex; flex-direction: column; gap: var(--sp-1); min-width: 0; flex: 1; }
+.mem-bar { display: flex; }
+.mem-bar .bar-fill.warn { background: var(--warn); }
+.mem-bar .bar-fill.crit { background: var(--crit); }
 .sys-err { color: var(--crit); max-width: 28ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sys-links { list-style: none; display: grid; gap: 6px; margin-bottom: var(--sp-3); font-size: var(--fs-sm); }
 .sys-links a { margin-right: var(--sp-2); }

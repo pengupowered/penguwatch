@@ -14,6 +14,7 @@
 .timeline-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .tl-title { font-weight: var(--fw-semi); overflow-wrap: anywhere; }
 .tl-ep-info { font-size: var(--fs-sm); color: var(--ink-2); display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.tl-time { font-weight: var(--fw-semi); white-space: nowrap; }
 .tl-countdown { white-space: nowrap; }
 @media (max-width: 720px) {
   .timeline-card { grid-template-columns: 48px 40px minmax(0, 1fr); }

@@ -94,6 +94,9 @@ fi
 # ---- build and recreate ----
 if [ $NO_BUILD = 0 ]; then
     step "Building $IMAGE"
+    # the builder stages first, tagged per tree, so a deploy leaves no orphaned stage image (scripts/lib-test-image.sh)
+    . "$ROOT/scripts/lib-test-image.sh"
+    build_test_stages penguwatch "$ROOT" Dockerfile "build wheel" || fail "building the builder stages failed"
     # a new date reruns the Debian upgrade layer, so a rebuild picks up OS security fixes
     APT_REFRESH="$(date -u +%Y-%m-%d)"; export APT_REFRESH
     run podman-compose build || fail "build failed"

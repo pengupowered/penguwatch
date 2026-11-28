@@ -67,16 +67,22 @@ class Notifier:
             raise RuntimeError("notifications are not configured")
         # the guarded transport refuses to connect to this machine or a link-local address (also after DNS), and no
         # proxy variable can route around it
-        async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport or GuardedTransport(),
-                                     trust_env=False) as client:
-            if self.kind == "ntfy":
-                # Header values must be latin-1; titles with other characters are percent-safe via ntfy's JSON API
-                headers = {"Title": event.title.encode("ascii", "replace").decode(), "Priority": str(event.priority),
-                           "Tags": ",".join(event.tags)}
-                resp = await client.post(self.url, content=event.message.encode("utf-8"), headers=headers)
-            else:
-                resp = await client.post(self.url, json=event.as_dict())
-            resp.raise_for_status()
+        # Only the status is needed, so the answer is streamed and none of it is read: httpx inflates every listed
+        # Content-Encoding with no limit (a few KB of `gzip, gzip` once killed the container), and "identity" asks the
+        # receiver not to compress. One deadline for the whole exchange: per-read timeouts alone let a receiver that
+        # trickles bytes hold the digest worker.
+        async with asyncio.timeout(self.timeout):
+            async with httpx.AsyncClient(timeout=self.timeout, transport=self.transport or GuardedTransport(),
+                                         trust_env=False) as client:
+                if self.kind == "ntfy":
+                    # Header values must be latin-1; titles with other characters are percent-safe via ntfy's JSON API
+                    headers = {"Title": event.title.encode("ascii", "replace").decode(), "Priority": str(event.priority),
+                               "Tags": ",".join(event.tags), "Accept-Encoding": "identity"}
+                    request_args = {"content": event.message.encode("utf-8"), "headers": headers}
+                else:
+                    request_args = {"json": event.as_dict(), "headers": {"Accept-Encoding": "identity"}}
+                async with client.stream("POST", self.url, **request_args) as resp:
+                    resp.raise_for_status()  # the status line only; the body is never read
 
 
 async def build_events(repo, optimizer, today: Optional[date] = None,

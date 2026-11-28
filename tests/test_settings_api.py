@@ -357,3 +357,35 @@ async def test_an_import_draft_saved_is_recorded_as_an_import(store):
         versions = (await ac.get("/api/settings/versions")).json()
     assert saved.status_code == 200 and plain.status_code == 200 and odd.status_code == 422
     assert [(v["revision"], v["source"]) for v in versions[:2]] == [(3, "save"), (2, "yaml_import")]
+
+
+# A settings file as an export of build 4a31feb wrote it (before the sync options became a base class every driver's
+# options inherit): the keys stay `simkl.<name>`.
+MAIN_EXPORT = """# PenguWatch settings (Settings > Export)
+simkl:
+  auto_sync_interval_minutes: 10
+  idle_after_hours: 24
+  idle_sync_interval_minutes: 240
+  sync_pace: fast
+  call_pause_seconds: 0.2
+  details_per_pass: 40
+  episode_lists_per_pass: 30
+  refresh_age_percent: 75
+"""
+MAIN_VALUES = {"simkl.auto_sync_interval_minutes": 10, "simkl.idle_after_hours": 24,
+               "simkl.idle_sync_interval_minutes": 240, "simkl.sync_pace": "fast", "simkl.call_pause_seconds": 0.2,
+               "simkl.details_per_pass": 40, "simkl.episode_lists_per_pass": 30, "simkl.refresh_age_percent": 75}
+
+
+async def test_a_settings_file_exported_by_main_still_imports_and_saves_under_the_same_keys(store):
+    async with client() as ac:
+        res = await ac.post("/api/settings/import", content=MAIN_EXPORT, headers={"Content-Type": "text/yaml"})
+        draft = ImportDraft.model_validate(res.json())
+        assert draft.values == MAIN_VALUES and draft.kept == []
+        saved = await put(ac, 1, draft.values, draft.lists, source="yaml_import")
+        export = await ac.get("/api/settings/export")
+    assert saved.status_code == 200
+    options = app.state.container.config.driver_options("simkl")
+    assert {key.split(".", 1)[1]: getattr(options, key.split(".", 1)[1]) for key in MAIN_VALUES} == {
+        key.split(".", 1)[1]: value for key, value in MAIN_VALUES.items()}
+    assert yaml.safe_load(export.text)["simkl"] == yaml.safe_load(MAIN_EXPORT)["simkl"]

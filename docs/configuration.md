@@ -86,6 +86,7 @@ a note until then). The key is the name used by Export, Import and the API.
 | Sync (SIMKL) | Check for changes every | `simkl.auto_sync_interval_minutes` | `30` min | 5 to 1440 | live | |
 | Sync (SIMKL) | Quiet after | `simkl.idle_after_hours` | `12` h | 1 to 168 | live | |
 | Sync (SIMKL) | Check while quiet every | `simkl.idle_sync_interval_minutes` | `180` min | 15 to 1440, not below the check above | live | |
+| Sync (SIMKL) | How aggressive | `simkl.sync_pace` | `normal` | `gentle`, `normal` or `fast` ([Sync](sync.md#how-aggressive)) | live | |
 | Optimizer | Services kept at once | `optimizer.max_active_services` | `3` | 1 to 10 | live | |
 | Optimizer | Weight of shared titles | `optimizer.household_priority_boost` | `2.0` | 0 to 10, per person beyond the first | live | |
 | Optimizer | Weight of complete seasons | `optimizer.ready_to_binge_boost` | `1.5` | 0 to 10 | live | |
@@ -94,6 +95,7 @@ a note until then). The key is the name used by Export, Import and the API.
 | Notifications (Daily digest) | Warn before a renewal | `notify.renewal_warning_days` | `3` days | 1 to 14 | live | |
 | Display | Theme for new browsers | `display.theme` | `default` | a theme id ([Themes](themes.md)) | live (next page load) | |
 | Display | Theme animation | `display.effects` | on | on or off | live (next page load) | |
+| Display | Phone tab bar | `display.phone_tabs` | `upnext`, `optimizer`, `library` (Up Next, Optimizer, Library) | 1 to 4 tab routes, no repeats; unknown names are dropped with a log line | live (next page load) | |
 | Display | Time zone | `server.timezone` | empty (the server's zone: `TZ`, else UTC) | empty or an IANA name | live | `PENGUWATCH_TZ` |
 | Integrations | Allow AI assistants to read (MCP) | `mcp.enabled` | off | on or off | live | `PENGUWATCH_MCP_ENABLED` |
 | Integrations | Grafana address | `display.grafana_url` | empty (no links) | a plain `http(s)://` base URL | live (next page load) | `PENGUWATCH_GRAFANA_URL` |
@@ -106,7 +108,17 @@ a note until then). The key is the name used by Export, Import and the API.
 | Advanced (History) | Bulk mark from | `history.bulk_min` | `3` episodes | 2 to 20 | live | |
 | Advanced (Logging) | Log level | `server.log_level` | `info` | `debug`, `info`, `warning`, `error` | live | `PENGUWATCH_LOG_LEVEL` |
 | Advanced (SIMKL) | App name sent to SIMKL | `simkl.app_name` | `PenguWatch` | 1 to 40 printable ASCII characters | restart | |
+| Advanced (SIMKL) | Pause between requests | `simkl.call_pause_seconds` | empty (the choice's: 1, 0.5 or 0.2 s) | 0.05 to 10 s | live | |
+| Advanced (SIMKL) | Titles' details per round | `simkl.details_per_pass` | empty (10, 25 or 60) | 1 to 500 | live | |
+| Advanced (SIMKL) | Episode lists per round | `simkl.episode_lists_per_pass` | empty (10, 25 or 60) | 1 to 500 | live | |
+| Advanced (SIMKL) | How old data may get | `simkl.refresh_age_percent` | empty (200, 100 or 50) | 10 to 1000 % | live | |
+| Advanced (SIMKL) | Largest library list reply | `simkl.max_library_reply_mb` | `128` MB | 1 to 1024 | live | |
+| Advanced (SIMKL) | Largest ratings list reply | `simkl.max_ratings_reply_mb` | `128` MB | 1 to 1024 | live | |
+| Advanced (SIMKL) | Largest episode list reply | `simkl.max_episode_list_reply_mb` | `64` MB | 1 to 1024 | live | |
+| Advanced (SIMKL) | Largest discovery reply | `simkl.max_discovery_reply_mb` | `32` MB | 1 to 1024 | live | |
+| Advanced (SIMKL) | Largest other reply | `simkl.max_other_reply_mb` | `16` MB | 1 to 1024 | live | |
 | Advanced (TVmaze) | Titles checked per schedule run | `tvmaze.schedule_max_titles` | `60` | 1 to 500 | live | |
+| Advanced (TVmaze) | Largest episode list reply | `tvmaze.max_episode_list_reply_mb` | `64` MB | 1 to 1024 | live | |
 | Advanced (TVmaze) | Requests per window | `tvmaze.rate_limit_calls` | `18` | 1 to 20 | restart | |
 | Advanced (TVmaze) | Rate window | `tvmaze.rate_window_seconds` | `10` s | above 0 to 60 | restart | |
 | Advanced (TVmaze) | Request timeout | `tvmaze.timeout_seconds` | `20` s | above 0 to 120 | restart | |
@@ -144,9 +156,43 @@ household:
     - {id: person4, name: Cid}   # person3 was removed: its id is not used again
 ```
 
+**How aggressive.** `simkl.sync_pace` sets how hard the background refresh of details and episode lists works:
+`gentle` (a 1 s pause between requests, 10 titles per round, data may get twice as old), `normal` (0.5 s, 25 titles,
+the usual ages: the pace PenguWatch always had) or `fast` (0.2 s, 60 titles, half the age: about twice the requests
+a day). The four Advanced numbers (`call_pause_seconds`, `details_per_pass`, `episode_lists_per_pass`,
+`refresh_age_percent`) win over the choice when set, one by one; empty takes the choice's. Requests are always made one
+at a time. The table is in [Sync](sync.md#how-aggressive).
+
 **Sync.** [Sync](sync.md#simkl) explains the intervals: while the app is in use it checks SIMKL every
 `auto_sync_interval_minutes`; after `idle_after_hours` without use it checks only every `idle_sync_interval_minutes`,
 and the next real use triggers a sync at once.
+
+**Largest reply (Advanced, SIMKL and TVmaze).** PenguWatch reads a reply from SIMKL or TVmaze as it arrives and stops
+as soon as it is over the limit of that kind of call, counting the bytes after decompression (a small compressed reply
+that inflates counts as inflated); a reply whose `Content-Length` already says it is over is not read at all. A reply
+needs about 8 times its size in memory to be parsed, so these are what keeps one oversized answer from using up the
+container's memory. The container is capped at 1.5 GB by default, so a library limit above about 150 MB needs a bigger
+memory cap first; the page allows up to 1024 MB. Each exchange also has one deadline (three times the client's timeout, plus 2 seconds per MB the call may read), so a server that sends a byte at a time cannot hold a sync; it counts as a network error. SIMKL's kinds: the **library** lists (`/sync/all-items`: about 1.2 KB per title and 56 bytes per
+watched episode; the owner's largest list is about 330 KB), the **ratings** lists, one title's **episode list**
+(about 700 KB for a daily show with 1,000 episodes; TVmaze's episode lists have the same limit, set under TVmaze),
+**discovery** (the trending files, the calendar files, search, looking a title up by an id) and **other**
+(a title's details, your account, what changed, the login, and the answer to a change you send). Every other TVmaze call
+(search, details, lookup, schedule) is read up to 16 MB, which is not a setting. The defaults are far above what a
+normal account needs; raise one if a reply of yours is refused. What happens over a limit:
+
+- A **library list**: PenguWatch asks for one status at a time (as it does when SIMKL says the list has too many
+  items). If one status is still over the limit, that media type is **not synced**: its titles are left exactly as they
+  were (nothing is removed, because a list that was not read is never read as an empty one), the other media types
+  sync, the sync is reported as failed with the list, the limit and what to do, and the last-sync error says so on
+  every screen that shows it. The same goes for the list of ids used to find removed titles, and for **ratings**.
+- A list that was refused is not asked for again for 24 hours (the answer would be as large), unless its limit was
+  changed in the meantime or you pressed **Sync now**.
+- An **episode list** (the refusal is kept per title in the database, so the skip and the note survive a restart; the System
+  card is in memory only): the stored list is kept, the title is tried again after 24 hours (at once when the limit was
+  raised), and the details dialog says "Episode list too large to refresh; showing the stored one."
+- **Discovery**: the trending lists try the next smaller file; any other list is empty this time, as with any other
+  error.
+- The System tab's **Replies over the limit** card lists the last 20, newest first, until that call works again.
 
 **Optimizer.** `max_active_services` is how many paid services the rotation planner may keep at once; the two weights
 raise a service's score for shared titles (the weight counts once per person beyond the first who wants a title, so
@@ -280,7 +326,9 @@ unset, which is why the compose files pass them as `${NAME:-}`.
 | `PENGUWATCH_ACCESS_TOKEN` | | Requires this token for every page and API call (see [Security](security.md)) |
 | `PENGUWATCH_ALLOWED_HOSTS` | | Extra host names the app may be reached by, comma separated; `.example.net` matches subdomains |
 | `PENGUWATCH_ALLOWED_ORIGINS` | | Extra browser origins allowed to make changes (a reverse proxy with another public name) |
-| `PENGUWATCH_COOKIE_SECURE` | | `1` when served over HTTPS, so the sign-in cookie is marked `Secure` |
+| `PENGUWATCH_READ_TOKEN` | | A second token that only reads (the API's `GET` routes except those that call SIMKL, `/metrics`, `POST /mcp`); for AI assistants and scripts; 32+ random characters, `openssl rand -hex 24` (see [Security](security.md#access-token)) |
+| `PENGUWATCH_SESSION_SECRET` | | 16+ random characters (`openssl rand -hex 32`) that sign the sign-in cookies and the calendar key instead of the token; recommended for calendar apps under rootless Podman; setting it signs everyone out once and changes the calendar URL once |
+| `PENGUWATCH_COOKIE_SECURE` | | `1` when served over HTTPS, so the sign-in cookie is marked `Secure` and answers carry `Strict-Transport-Security` |
 | `PENGUWATCH_SESSION_MAX_AGE_DAYS` | `30` | How long a browser sign-in lasts (at least 0.0417, one hour; at most 400) |
 | `PENGUWATCH_MAX_BODY_BYTES` | `262144` | Largest accepted request body |
 | `PENGUWATCH_MCP_ENABLED` | | **Pins** `mcp.enabled` (`true` or `false`; the read-only MCP endpoint, see [MCP](mcp.md)) |

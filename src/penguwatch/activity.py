@@ -35,7 +35,7 @@ def is_user_interaction(method: str, path: str) -> bool:
         return True
     if any(_under(path, p) for p in OPERATIONAL_PREFIXES):
         return False
-    return path not in PASSIVE_GET_PATHS and not PASSIVE_GET_RE.match(path)
+    return path not in PASSIVE_GET_PATHS and not PASSIVE_GET_RE.fullmatch(path)
 
 
 def pick_interval_minutes(idle: bool, active_minutes: int, idle_minutes: int) -> int:

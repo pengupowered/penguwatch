@@ -6,7 +6,6 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from penguwatch import clock
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.history import parse_stamp
 from penguwatch.main import app
 from penguwatch.models import MediaType, ServiceConfig, Show, ShowStatus
@@ -29,12 +28,9 @@ def set_now(monkeypatch, *args):
 
 
 @pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "history.db"))
-    await r.initialize([ServiceConfig(id="netflix", name="Netflix", monthly_cost=30.44, is_active=True),
-                        ServiceConfig(id="max", name="Max", monthly_cost=10.0, is_active=False)])
-    yield r
-    await r.close()
+async def repo(make_repo):
+    return await make_repo("history.db", [ServiceConfig(id="netflix", name="Netflix", monthly_cost=30.44, is_active=True),
+                                          ServiceConfig(id="max", name="Max", monthly_cost=10.0, is_active=False)])
 
 
 async def add_show(repo, title, stamps, runtime=60, service="netflix", genres=("Drama",), **fields):

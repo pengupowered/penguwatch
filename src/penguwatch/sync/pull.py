@@ -10,12 +10,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-from penguwatch.drivers.base import LOCAL_ID, LibraryEntry, PullBatch, SyncChange
+from penguwatch import clock
+from penguwatch.drivers.base import LOCAL_ID, LibraryEntry, PullBatch, SyncChange, SyncError
 from penguwatch.models import MediaType, Show
 from penguwatch.sync import ops as sync_ops
-from penguwatch.sync.enrich import _iso, _utcnow
 from penguwatch.sync.ops import STATUS_LABELS, describe_episodes
-from penguwatch.sync.titles import entry_to_show
+from penguwatch.neutral.titles import entry_to_show
 
 logger = logging.getLogger("penguwatch.sync")
 
@@ -47,6 +47,31 @@ class _PullCtx:
         return self.staged if self.stage else None
 
 
+@dataclass
+class _KeepTarget:
+    """What Keep mine wants the account to list as watched (PullMixin._keep_target)."""
+
+    episodes: set  # season > 0: the episodes PenguWatch counts, as far as it can name them
+    specials: set  # season 0 watched here: not in the count, sent on top
+    complete: bool  # `episodes` are as many as PenguWatch's watched count
+    own: bool  # numbered by the account's own catalogue (PullMixin._numbered_like_account)
+
+    @property
+    def exact(self) -> bool:
+        """Only then may Keep mine take episodes off the account."""
+        return self.complete and self.own
+
+
+@dataclass
+class _KeepSteps:
+    """The rows Keep mine queues for a watched count (PullMixin._keep_steps), in this order."""
+
+    clear: bool  # the whole title's history on the account first
+    remove: set
+    add: set
+    exact: bool  # the account will match PenguWatch (else only named episodes are added)
+
+
 class PullMixin:
     # ------------------------------------------------------------------ pull
 
@@ -69,7 +94,7 @@ class PullMixin:
         nothing the batch wrote can make it stale."""
         if entry is None:
             return None
-        remote = entry_to_show(entry)
+        remote = entry_to_show(entry, existing)  # its rating columns: what the readings change on the stored title
         key = remote.ids.get(self.library.key_provider)
         if not key:
             return None
@@ -92,7 +117,8 @@ class PullMixin:
                 "media_type": media_type.value,
                 "is_ended": 1 if remote.is_ended else 0,
             }
-            for col in ("year", "poster", "banner", "overview", "network", "simkl_rating", "imdb_rating", "imdb_votes"):
+            for col in ("year", "poster", "banner", "overview", "network", "simkl_rating", "simkl_votes", "imdb_rating",
+                        "imdb_votes", "imdb_rating_source", "released_on"):
                 val = getattr(remote, col)
                 if val not in (None, ""):
                     fields[col] = val
@@ -207,7 +233,15 @@ class PullMixin:
                         "removed": describe_episodes(removed) if removed else None,
                     })
             elif remote.watched_episodes != existing.watched_episodes:
-                changes.append({"field": "watched", "local": existing.watched_episodes, "remote": remote.watched_episodes})
+                change = {"field": "watched", "local": existing.watched_episodes, "remote": remote.watched_episodes}
+                remote_set = {(s_, n) for s_, n, _ in watched or []}
+                steps = self._keep_steps(await self._keep_target(existing, remote_set, fetch=False), remote_set,
+                                         remote.watched_episodes, existing.watched_episodes)
+                # Keep mine fetches a missing list from the account's own catalogue first: that may name them all
+                will_fetch = not existing.episodes_synced_at and self._numbered_like_account(existing)
+                if not (steps and steps.exact) and not will_fetch:
+                    change["keep_note"] = self._keep_note(existing, steps)  # said before the person chooses
+                changes.append(change)
         if not changes:
             return None
         return {**base, "kind": "update", "show_id": existing.id, "changes": changes}
@@ -309,20 +343,24 @@ class PullMixin:
         stats = ctx.stats
         if ctx.staged:
             # Keep the old cursor so these changes are re-fetched until the user decides
-            merged: Dict[str, Dict[str, Any]] = {}
-            for e in ctx.staged:
-                prev = merged.get(e["key"])
-                if prev and prev.get("rating_only") is None and e.get("rating_only"):
-                    continue  # full entry already covers the rating
-                merged[e["key"]] = e
-            await self.repository.set_state("incoming_staged", json.dumps({
-                "cursor": cursor, "at": _iso(_utcnow()), "entries": list(merged.values()),
-            }))
-            stats["staged"] = len(merged)
+            stats["staged"] = await self._save_staged(ctx, cursor)
         else:
             await self.repository.delete_state("incoming_staged")
             await self.repository.set_state(self.state_key("cursor"), json.dumps(cursor))
         return stats
+
+    async def _save_staged(self, ctx: "_PullCtx", cursor: Any) -> int:
+        """Stores the changes staged for review under `cursor`; returns how many entries."""
+        merged: Dict[str, Dict[str, Any]] = {}
+        for e in ctx.staged:
+            prev = merged.get(e["key"])
+            if prev and prev.get("rating_only") is None and e.get("rating_only"):
+                continue  # full entry already covers the rating
+            merged[e["key"]] = e
+        await self.repository.set_state("incoming_staged", json.dumps({
+            "cursor": cursor, "at": clock.iso(clock.utc_now()), "entries": list(merged.values()),
+        }))
+        return len(merged)
 
     async def _unchanged_since_staged(self, cursor: Any) -> Optional[int]:
         """Entries still awaiting review if the library has not moved since they were staged, else None.
@@ -360,8 +398,20 @@ class PullMixin:
                        stats={"mode": "delta", "updated": 0, "removed": 0, "touched_ids": []}, staged=[])
         if plan.mode == "full":
             ctx.stats["mode"] = "full"
-        async for part in self.library.pull(plan, saved):
-            await self._apply_pull_batch(ctx, part)
+        try:
+            async for part in self.library.pull(plan, saved):
+                await self._apply_pull_batch(ctx, part)
+        except SyncError as e:
+            if e.kind != "too_large":
+                raise
+            # The driver read every part it could and refused the ones over its size limit (it yielded no listing for
+            # those, so nothing is read as removed). What was read is applied; the cursor is NOT saved, so the next
+            # pull reads the refused parts again; held adds stay held. The engine reports the error after the upkeep.
+            # In review mode what was read sits in ctx.staged: it is kept for the person under the OLD cursor, so the
+            # next pull rebuilds it and resolving it can never move the cursor past the refused part.
+            if ctx.staged:
+                await self._save_staged(ctx, saved)
+            return {**ctx.stats, "partial_error": e}
         return await self._finish_pull(ctx, plan.cursor)
 
     # ------------------------------------------------------------------ review (incoming)
@@ -425,9 +475,16 @@ class PullMixin:
         if not local:
             return
         if e["kind"] == "removed":
+            # Removing a title also erased its watch history and rating there: send them again, the watched episodes
+            # first and the list status after them (episodes can move the title on the account), as for a cleared
+            # history (_keep_watched)
+            if mt != MediaType.MOVIE:  # (a movie's status carries its watched state)
+                await self._keep_watched(local, set(), 0)
             await self.queue_list_move(
                 local, local.status, summary=f"Re-add to {self.library.label} as {STATUS_LABELS[local.status.value]}",
                 force_approved=True)
+            if local.user_rating:
+                await self._queue(sync_ops.rating_op(local, int(round(local.user_rating))), local, force_approved=True)
             return
         for ch in e["changes"]:
             if ch["field"] == "status":
@@ -444,5 +501,96 @@ class PullMixin:
                     await self._queue(sync_ops.episodes_op(local, extra_remote, False, None), local,
                                       force_approved=True)
                 if missing_remote:
-                    await self._queue(sync_ops.episodes_op(local, missing_remote, True, _iso(_utcnow())), local,
+                    await self._queue(sync_ops.episodes_op(local, missing_remote, True, clock.iso(clock.utc_now())), local,
                                       force_approved=True)
+            elif ch["field"] == "watched":  # counts only: one side has no per-episode detail
+                entry = self._staged_change(e).entry
+                remote_set = {(s_, n) for s_, n, _ in (entry.watched if entry and entry.watched else [])}
+                await self._keep_watched(local, remote_set, ch.get("remote") or 0)
+
+    def _numbered_like_account(self, show: Show) -> bool:
+        """Whether the title's episode list comes from the library driver's own catalogue, so its season/episode numbers
+        are the ones the account uses (an anime's TVmaze list, say, may number them otherwise)."""
+        catalog = self.catalog_for(show)
+        return catalog is not None and catalog.key_provider == self.library.key_provider
+
+    async def _keep_target(self, local: Show, remote_set: set, fetch: bool = True) -> Optional[_KeepTarget]:
+        """The episodes the account should list as watched to match `local` (None: PenguWatch can name none).
+        PenguWatch's own watched episodes when they are as many as its count; with only a count (or fewer episodes
+        than it), the first N: of the account's own list when that has at least N (no guessing about numbering), else
+        of the title's episode list (fetched when `fetch`). Either way only when the episodes PenguWatch has marked are
+        among them; otherwise its marked episodes, as an incomplete target."""
+        rows, specials = set(), set()
+        for x in await self.repository.get_episodes(local.id):
+            if x.is_watched:
+                (rows if x.season > 0 else specials).add((x.season, x.number))
+        count = max(0, local.watched_episodes)
+        own = self._numbered_like_account(local)
+        if len(rows) == count:
+            return _KeepTarget(rows, specials, True, own or not (rows or specials))
+        regular_remote = sorted(e for e in remote_set if e[0] > 0)
+        if count <= len(regular_remote) and rows <= set(regular_remote[:count]):
+            return _KeepTarget(set(regular_remote[:count]), specials, True, own or not specials)  # the account's numbers
+        if fetch:
+            await self.ensure_episode_list(local, stored_will_do=True)
+        aired = [(x.season, x.number) for x in await self._ordered_aired(local.id)]
+        if len(aired) >= count and rows <= set(aired[:count]):
+            return _KeepTarget(set(aired[:count]), specials, True, own)
+        return _KeepTarget(rows, specials, False, own) if rows or specials else None
+
+    @staticmethod
+    def _keep_steps(target: Optional[_KeepTarget], remote_set: set, remote_count: int,
+                    local_count: int) -> Optional[_KeepSteps]:
+        """What Keep mine queues for a differing watched count (None: nothing, the account keeps its count).
+
+        Episodes are taken off the account (the whole title's history cleared, or listed episodes unwatched) only when
+        PenguWatch names every episode it counts, numbered as the account numbers them (`_KeepTarget.exact`). Otherwise
+        nothing is taken away: when the account has fewer than PenguWatch, the named episodes it may lack are sent."""
+        if target is None:
+            return None
+        want = target.episodes | target.specials  # specials (season 0) are not in the count: they go on top
+        if target.exact:
+            if remote_set:
+                return _KeepSteps(False, remote_set - want, want - remote_set, True)
+            return _KeepSteps(remote_count > 0, set(), want, True)
+        if remote_count > 0 and remote_count >= local_count:
+            return None  # matching would mean taking episodes off the account that PenguWatch cannot name
+        add = want - remote_set
+        return _KeepSteps(False, set(), add, False) if add else None
+
+    def _keep_note(self, local: Show, steps: Optional[_KeepSteps]) -> str:
+        """What the review says beforehand when Keep mine cannot make the account's watched count match."""
+        label, n = self.library.label, local.watched_episodes
+        why = (f"Keep mine cannot make {label} match: PenguWatch cannot say which {n} episodes are watched as {label} "
+               "numbers them, so")
+        if steps is None or not steps.add:
+            return f"{why} {label} keeps its count."
+        return (f"{why} it only marks the {len(steps.add)} it can name as watched there and takes none away; {label} "
+                "keeps the rest of its count.")
+
+    async def _keep_watched(self, local: Show, remote_set: set, remote_count: int) -> None:
+        """Queues what makes the account's watched episodes equal PenguWatch's (`_keep_steps`). With the account's
+        episodes known only as a count, they are cleared (the whole title) and PenguWatch's sent again, then the list
+        status and the rating restored (a cleared history can move the title and drops its rating). The rows after a
+        clear are never given up on (`restores`): the account's history must not stay cleared."""
+        steps = self._keep_steps(await self._keep_target(local, remote_set), remote_set, remote_count,
+                                 local.watched_episodes)
+        if steps is None:
+            logger.warning(f"Keep mine: PenguWatch cannot name the {local.watched_episodes} watched episodes of "
+                           f"{local.title}; {self.library.label} keeps its watched count.")
+            return
+        if not steps.exact:
+            logger.info(f"Keep mine: {local.title}: only the {len(steps.add)} episodes PenguWatch can name are sent to "
+                        f"{self.library.label}; nothing is taken away there.")
+        if steps.clear:
+            await self._queue(sync_ops.episodes_op(local, [], False, None), local, force_approved=True)
+        if steps.remove:
+            await self._queue(sync_ops.episodes_op(local, steps.remove, False, None), local, force_approved=True)
+        if steps.add:
+            await self._queue(sync_ops.episodes_op(local, steps.add, True, clock.iso(clock.utc_now())), local,
+                              force_approved=True, restores=steps.clear)
+        if steps.clear:
+            await self.queue_list_move(local, local.status, force_approved=True, restores=True)
+            if local.user_rating:  # clearing the whole title's history also drops its rating there
+                await self._queue(sync_ops.rating_op(local, int(round(local.user_rating))), local, force_approved=True,
+                                  restores=True)

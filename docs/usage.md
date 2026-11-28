@@ -5,7 +5,9 @@ The dashboard is a single page with tabs. Every tab has an address (`#/upnext`, 
 
 ## Up Next
 
-Every show you're watching with its exact next episode (`S02E05 – Title`), a progress bar and episodes left. **Watched**
+Every show you're watching with its exact next episode (`S02E05 – Title`), a progress bar and episodes left. An episode
+counts as aired from the minute it airs: a caught-up show says "Next episode airs today 10:26 AM" (in your time zone),
+and the "Aired today" chip counts only episodes whose time has passed. **Watched**
 checks it off and sends that exact episode to your library service (SIMKL by default; nothing is sent with the local library). Filter to the services you have right now, to episodes
 that aired today, or (with two or more people in the household) to one person's own titles or the shared ones ("Both
 want" with two people).
@@ -21,9 +23,16 @@ want" with two people).
   text underneath. The calendar feed reads "Frieren: Beyond Journey's End (Sousou no Frieren) S01E05".
 * **Forgiving search:** accents, case, punctuation and long vowels are ignored. "shogun", "shougun" and "shoogun" all
   find *Shōgun*; "pokemon" finds *Pokémon*; "rezero" finds *Re:Zero*. The search covers the stored title, the English
-  title, the catalogue's alternative titles, the network and genres.
+  title, the catalogue's alternative titles, the network and genres. A title's initials find it too: "snl" finds
+  *Saturday Night Live* and "himym" *How I Met Your Mother* (the whole initials, so "sn" does not; digits count, "&"
+  is no word, "The" counts). In Add title, a search for "SNL" lists the exact title first, then the titles with those
+  initials (the ones already in your library first, then the most voted), then the titles that start with "SNL".
 * **Likely interest:** sort the library by a 0-100 score built from the rating (with shrinkage for few votes), your
   genre taste (what you finished or rated) and household signals; the badge's tooltip says why.
+* **Not out yet:** a title that has not been released shows a "Not out yet" badge ("Out 1 Oct 2027" when its date is
+  known) and its ratings in italics with a dashed outline: they come from a few early voters. The rating sorts and the
+  Likely-interest sort list titles that are out first, and Tonight's Pick never chooses a title that is not out. An
+  anime whose IMDb badge says "MAL" has no IMDb rating: the number is its MyAnimeList score.
 * Per title: status, your rating, priority, notes, who wants to watch it (with two or more people: tick the people
   in the details dialog or with the card's "who" button), and the service it streams on. Household fields are never
   overwritten by a sync. The Library's Audience filter shows anyone's titles, one person's own, or the shared ones; a
@@ -75,13 +84,16 @@ Discover needs a driver that offers `discovery` (SIMKL does; TVmaze does not, so
 A weighted random pick filtered by service availability, audience (anyone's, the shared titles, or one person's own
 pick), rating, binge-readiness and show or movie. A title two people want is three times as likely, one three or more
 want nine times.
-Caught-up shows are skipped.
+Caught-up shows are skipped, and so are titles that are not out yet.
 
 ## Air schedule and calendar feed
 
-Upcoming episodes for the titles you track, plus a subscribable **iCal feed** for your phone, Google or Outlook
+Upcoming episodes for the titles you track, each with its air time when it is known (in your time zone; entries
+are ordered by time within a day), plus a subscribable **iCal feed** for your phone, Google or Outlook
 calendar. The feed also has an all-day event for each active paid service's next renewal (monthly or yearly) and a
-"cancel by" reminder the day before when the optimizer says the service is not worth keeping. Event ids are stable,
+"cancel by" reminder the day before when the optimizer says the service is not worth keeping. An episode with a
+known air time is a timed event as long as the title's runtime (30 minutes when unknown), otherwise an all-day event.
+Event ids are stable,
 so calendars update them in place. With an access token set, the feed URL shown on the Air Schedule tab carries its
 own key, because calendar apps cannot sign in.
 

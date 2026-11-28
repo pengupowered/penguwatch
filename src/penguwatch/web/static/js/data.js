@@ -10,12 +10,21 @@ import { state } from "./state.js";
 const SOON_MS = 150;
 const LATER_MS = 1500;
 const loaders = [];
+const lateLoaders = [];   // [fn, tabId]
+let firstLoadDone = false;
 let soonTimer = null;
 let laterTimer = null;
 
 // A tab's or dialog's first load, run by loadAllData() (and again after a sync).
 export function registerLoader(fn) {
   loaders.push(fn);
+}
+
+// A load for a figure the first screen does not need (the header's "unused", the Library's tidy count): on the page's
+// first load it runs after the first screen's data is in and the browser is idle (or with them when `tabId` is the tab
+// showing); on every later loadAllData() it runs with the others.
+export function registerLateLoader(fn, tabId = null) {
+  lateLoaders.push([fn, tabId]);
 }
 
 // The streaming services (state.services): the Library filter, the cards' service picker, the Services tab and the
@@ -52,7 +61,15 @@ export async function loadStats() {
 
 export async function loadAllData() {
   await Promise.all([loadServices(), loadDrivers()]);
-  await Promise.all([loadRatingSources(), loadStats(), checkLibraryStatus(), ...loaders.map((fn) => fn())]);
+  const first = !firstLoadDone;
+  firstLoadDone = true;
+  const now = lateLoaders.filter(([, tab]) => !first || (tab && tab === state.activeTab)).map(([fn]) => fn());
+  await Promise.all([loadRatingSources(), loadStats(), checkLibraryStatus(), ...loaders.map((fn) => fn()), ...now]);
+  if (first) {
+    const run = () => lateLoaders.filter(([, tab]) => !(tab && tab === state.activeTab)).forEach(([fn]) => fn());
+    if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 1000 });
+    else setTimeout(run, 200);
+  }
 }
 
 // A subscription was switched on or off: whatever depends on which services are active refreshes

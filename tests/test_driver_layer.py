@@ -127,9 +127,35 @@ async def test_an_unknown_driver_in_config_yaml_is_left_out_and_the_start_goes_o
 @pytest.mark.parametrize("raw,want", [
     (123, 123), ("123", 123), (" tt0903747 ", "tt0903747"), ("0123", "0123"), (0, None), ("", None), (None, None),
     (True, None), (-4, None), (1.5, None),
+    # from outside services: never raises (one bad id must not fail a whole pull), the bad id is dropped
+    ("²", None), ("١٢", None), ("9" * 5000, None), ("9" * 19, None), ("9" * 18, 10 ** 18 - 1), (2 ** 63 - 1, 2 ** 63 - 1),
+    (2 ** 63, None), (2 ** 200, None), ("0" + "9" * 30, None), ("tt²", "tt²"),
 ])
 def test_normal_id(raw, want):
     assert normal_id(raw) == want
+
+
+def test_one_bad_upstream_id_does_not_fail_a_pull():
+    """A SIMKL listing with one item whose ids are not usable: the other items are read, the bad ids left out."""
+    from types import SimpleNamespace
+
+    from penguwatch.drivers.simkl.mapper import title_ids
+    from penguwatch.drivers.simkl.options import SimklOptions
+    from penguwatch.drivers.simkl.service import SimklLibrary
+    from penguwatch.drivers.tvmaze.mapper import show_ids
+    from penguwatch.models import MediaType
+
+    lib = SimklLibrary(SimpleNamespace(client=None, repository=None, options=SimklOptions(), ensure_credentials=None))
+    items = [{"show": {"title": "Good one", "ids": {"simkl": 1, "imdb": "tt0000001"}}, "status": "watching"},
+             {"show": {"title": "Bad imdb", "ids": {"simkl": 2, "imdb": "²", "tmdb": "9" * 5000}}, "status": "watching"},
+             {"show": {"title": "Long imdb", "ids": {"simkl": 3, "imdb": "9" * 5000}}, "status": "watching"},
+             {"show": {"title": "Good two", "ids": {"simkl": 4, "imdb": "tt0000004"}}, "status": "plantowatch"}]
+    changes = lib._changes(items, MediaType.SHOW)
+    assert [c.ids for c in changes] == [{"simkl": 1}, {"simkl": 2}, {"simkl": 3}, {"simkl": 4}]
+    assert [c.entry.title.ids for c in changes] == [{"simkl": 1, "imdb": "tt0000001"}, {"simkl": 2}, {"simkl": 3},
+                                                    {"simkl": 4, "imdb": "tt0000004"}]
+    assert title_ids({"ids": {"simkl": 1, "imdb": "²"}}) == {"simkl": 1}
+    assert show_ids({"id": 1, "externals": {"imdb": "9" * 5000, "thetvdb": 2 ** 70}}) == {"tvmaze": 1}
 
 
 def test_normal_ids_keeps_usable_values_under_lower_case_names():
@@ -157,16 +183,29 @@ VENDOR_PLACES = {
     "drivers/simkl/": "the driver itself",
     "drivers/__init__.py": "the registry imports every driver",
     "db/migrations/": "migrations move the data the pre-driver code left under the service's name",
+    "config.example.yaml": "the example config has the driver's own section and names it as the default driver",
 }
-# Identifiers that keep the name by decision: the built-in rating source's storage column (the owner kept the
-# columns as storage; generic code reaches them through the drivers' rating sources)
-VENDOR_IDENTIFIERS = ("simkl_rating",)
+# Identifiers that keep the name by decision: the built-in rating sources' storage columns (the owner kept the
+# columns as storage; generic code reaches them through the drivers' rating sources). simkl_votes (0021) is the
+# vote count of the same source, stored like imdb_votes. They are the only mentions allowed in any file type.
+VENDOR_IDENTIFIERS = ("simkl_rating", "simkl_votes")
+# The files the name must stay out of: code, the page (JS, HTML, CSS), data and defaults (YAML, JSON), icons
+VENDOR_SUFFIXES = (".py", ".js", ".html", ".css", ".yaml", ".yml", ".json", ".svg", ".webmanifest")
 
 
 def _python_modules():
     for path in sorted(SRC.rglob("*.py")):
         rel = path.relative_to(SRC).as_posix()
         if not any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in VENDOR_PLACES):
+            yield rel, path
+
+
+def _vendor_checked_files():
+    """Every text file the package ships that may not name the service (not only the Python modules)."""
+    for path in sorted(SRC.rglob("*")):
+        rel = path.relative_to(SRC).as_posix()
+        if (path.is_file() and path.suffix in VENDOR_SUFFIXES and "__pycache__" not in path.parts
+                and not any(rel == p or (p.endswith("/") and rel.startswith(p)) for p in VENDOR_PLACES)):
             yield rel, path
 
 
@@ -183,7 +222,7 @@ def vendor_mentions(text: str):
 
 
 def test_nothing_outside_the_driver_names_its_service():
-    offenders = [f"{rel}:{n}: {line}" for rel, path in _python_modules()
+    offenders = [f"{rel}:{n}: {line}" for rel, path in _vendor_checked_files()
                  for n, line in vendor_mentions(path.read_text(encoding="utf-8"))]
     assert offenders == []
 
@@ -206,3 +245,6 @@ def test_the_guard_finds_a_mention_and_an_import():
     assert vendor_mentions("show.simkl_rating or show.imdb_rating") == []
     assert vendor_mentions("show.simkl_rating_x") != []
     assert list(_python_modules()) and all(not rel.startswith("drivers/simkl/") for rel, _ in _python_modules())
+    kinds = {Path(rel).suffix for rel, _ in _vendor_checked_files()}
+    assert {".py", ".js", ".html", ".yaml", ".json"} <= kinds  # the page and the YAML defaults are scanned too
+    assert not any(rel == "config.example.yaml" for rel, _ in _vendor_checked_files())

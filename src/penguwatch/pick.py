@@ -11,9 +11,11 @@ from penguwatch.models import MediaType, Priority, RandomPickFilter, Show, ShowS
 
 
 def candidates(shows: List[Show], filters: RandomPickFilter) -> List[Show]:
-    """The shows that could be tonight's pick: open, with something to watch, and passing the filter's rating,
+    """The shows that could be tonight's pick: open, out already, with something to watch, and passing the filter's rating,
     binge and genre conditions."""
     found = [s for s in shows if s.status not in (ShowStatus.COMPLETED, ShowStatus.DROPPED)]
+    # Nothing that is not out yet (penguwatch.release)
+    found = [s for s in found if s.is_released]
     # Shows that are caught up have nothing to watch tonight
     found = [s for s in found if s.media_type == MediaType.MOVIE or s.episodes_left > 0 or s.aired_episodes == 0]
     if filters.min_rating:

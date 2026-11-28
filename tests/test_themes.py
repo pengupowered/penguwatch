@@ -655,8 +655,8 @@ PAGE_HOOKS = {
     "the Settings rows": [("set-sec", ["static/panels/settings/panel.js"]), ("set-row", ["static/panels/settings/fields.js"]),
                           ("set-card", ["static/panels/settings/lists/webhooks.js"])],
     "the Settings bar": [("set-bar", ["static/panels/settings/panel.html"])],
-    "History's charts": [("hc-svg", ["static/panels/history/charts.js"]), ("hc-grid", ["static/panels/history/charts.js"]),
-                         ("hc-axis", ["static/panels/history/charts.js"]), ("hc-bar", ["static/panels/history/charts.js"])],
+    "History's charts": [("hc-svg", ["static/js/charts.js"]), ("hc-grid", ["static/js/charts.js"]),
+                         ("hc-axis", ["static/js/charts.js"]), ("hc-bar", ["static/js/charts.js"])],
     "posters (left alone)": [("poster", ["static/panels/upnext/panel.js", "static/panels/watchlist/cards.js"]),
                              ("on-image", ["static/panels/watchlist/cards.js"])],
 }
@@ -675,7 +675,9 @@ def test_the_page_keeps_the_hooks_a_skin_relies_on(part):
         token = re.compile(rf"(?<![\w-]){re.escape(name)}(?![\w-])")
         for rel_path in files:
             source = (WEB / rel_path).read_text(encoding="utf-8")
-            assert any(token.search(c) for c in re.findall(r'class(?:Name)?\s*=\s*["`]([^"`]*)', source)), f"{name} in {rel_path}"
+            # a class in markup (class="...") or in a look's `cls: {...}` table of class names (js/charts.js)
+            written = re.findall(r'class(?:Name)?\s*=\s*["`]([^"`]*)', source) + re.findall(r'\bcls:\s*\{([^}]*)\}', source)
+            assert any(token.search(c) for c in written), f"{name} in {rel_path}"
         assert re.search(rf"(^|[\s,>}}]|:is\(|:not\()\.{re.escape(name)}(?![\w-])", css, re.M), f".{name} has no rule"
 
 

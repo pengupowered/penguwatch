@@ -1,4 +1,5 @@
 // Up Next: the next episode of every show in progress, on the demo library (scripts/demo_library.py).
+import fs from "node:fs";
 export const subject = "panel:upnext";
 export const variants = ["demo"];
 
@@ -22,6 +23,34 @@ export const steps = [
     eq("its poster (a data: URL of the demo library) is drawn", card.poster, true);
     eq("it opens the details dialog", card.open, true);
     await noOldLabels();
+  }],
+
+  // scripts/demo_library.py: Starlit Ramen has an episode that aired five minutes before the library was built, Lighthouse Row is
+  // caught up with its next episode later today (AIRED_EARLIER_TODAY, AIRS_LATER_TODAY)
+  ["an episode that aired minutes ago counts as aired today, one airing later today says when (1440 and 390 px)", async ({ click, eq, goTab, layoutSettled, ok, page, phone, until, waitSome }) => {
+    await goTab("upnext");
+    await waitSome("#upnext-container .upnext-card");
+    const read = () => page.$$eval("#upnext-container .upnext-card", (cards) => Object.fromEntries(cards.map((c) => {
+      const box = c.querySelector(".upnext-ep").getBoundingClientRect();
+      return [c.querySelector(".upnext-title a").textContent.trim(), { ep: c.querySelector(".upnext-ep").textContent.replace(/\s+/g, " ").trim(), inside: box.width > 0 && box.left >= 0 && box.right <= innerWidth + 0.5 }];
+    })));
+    const check = async (where) => {
+      const cards = await read();
+      const later = cards["Lighthouse Row"];
+      ok(`${where}: the caught-up title says "airs today" with its time (${later?.ep})`, /Caught up\. Next episode airs today \d{1,2}:\d{2}/.test(later?.ep ?? ""));
+      eq(`${where}: and the line is inside the window`, later.inside, true);
+      ok(`${where}: the title that aired minutes ago is ready to watch (${cards["Starlit Ramen"]?.ep})`, /^S01E10/.test(cards["Starlit Ramen"]?.ep ?? ""));
+    };
+    await check("1440 px");
+    await phone(async () => { await layoutSettled(); await check("390 px"); });
+    const cardsBefore = await page.$$eval("#upnext-container .upnext-card", (els) => els.length);
+    const today = await page.$eval('#upnext-chips [data-chip="today"] .chip-count', (e) => Number(e.textContent));
+    eq("the Aired today chip counts the episode whose time has passed, not the one still to come", today, 1);
+    await click('#upnext-chips [data-chip="today"]');
+    await until((n) => document.querySelectorAll("#upnext-container .upnext-card").length === n, today);
+    eq("and lists it", await page.$$eval("#upnext-container .upnext-title a", (els) => els.map((e) => e.textContent.trim()).join()), "Starlit Ramen");
+    await click('#upnext-chips [data-chip="all"]');
+    await until((n) => document.querySelectorAll("#upnext-container .upnext-card").length === n, cardsBefore);
   }],
 
   ["the Both want chip narrows the list to the count it shows, All brings it back", async ({ click, eq, ok, page, until, waitSome }) => {
@@ -83,4 +112,17 @@ export const steps = [
       eq("sticks out", (await sticksOut()).join(" | "), "");
     });
   }, { variants: ["household"] }],
+  // js/util.js hasAired is the page's copy of the server's "has it aired" rule (docs/ui.md, "Client copies of server rules");
+  // tests/data/aired_rule_cases.json is run against the server's rule too (tests/test_aired_rule_cases.py)
+  ["the page's hasAired agrees with the server's rule on the shared table of cases", async ({ eq, page }) => {
+    const table = JSON.parse(fs.readFileSync(new URL("../../data/aired_rule_cases.json", import.meta.url), "utf8"));
+    const got = await page.evaluate(async (t) => {
+      const main = [...document.scripts].find((s) => /\/js\/main\.js/.test(s.src));
+      const { hasAired, householdDay } = await import(new URL("util.js", main.src).href);
+      const now = new Date(t.now);
+      return { today: householdDay(now), answers: t.cases.map((c) => [c.name, hasAired(c.air_at, c.air_date, now)]) };
+    }, table);
+    eq("the household's date at the table's `now`", got.today, table.today);
+    eq("cases where the page and the server differ", got.answers.filter(([name, aired]) => aired !== table.cases.find((c) => c.name === name).aired).map(([name]) => name).join(" | "), "");
+  }],
 ];

@@ -3,7 +3,7 @@
 import httpx
 import pytest
 
-from penguwatch.drivers.simkl.client import SimklClient
+from penguwatch.drivers.simkl.client import SIMKL_DATA_URL, Call, SimklClient
 
 
 def answer(status, body=b"", headers=None):
@@ -40,3 +40,15 @@ def test_a_success_body_that_is_empty_or_not_json_is_an_empty_object():
 
 async def test_an_unexpired_token_is_sent_as_it_is(client):
     assert await client._renew_if_expired(True) == "tok"
+
+
+def test_a_call_names_itself_by_method_and_path_never_the_query():
+    assert Call("GET", "/sync/all-items/anime?date_from=x").label == "GET /sync/all-items/anime"
+    assert Call("GET", "/tv/1", what="a title's details").label == "a title's details"
+    assert Call("GET", "/tv/1").url == "https://api.simkl.com/tv/1"
+    assert Call("GET", f"{SIMKL_DATA_URL}/calendar/tv.json").url == f"{SIMKL_DATA_URL}/calendar/tv.json"
+
+
+async def test_an_unknown_call_option_is_refused(client):
+    with pytest.raises(TypeError):
+        await client._request("GET", "/sync/activities", retry=3)  # a typo is an error, never a silent default

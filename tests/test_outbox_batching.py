@@ -6,14 +6,11 @@ import httpx
 import pytest
 import respx
 
-from penguwatch.db.repository import DatabaseRepository
-from penguwatch.models import ServiceConfig
 from penguwatch.drivers.simkl import auth as auth_state
 from penguwatch.sync import push
-from penguwatch.drivers.simkl.client import SIMKL_BASE_URL, SimklClient
+from penguwatch.drivers.simkl.client import SIMKL_BASE_URL
 from penguwatch.drivers.base import SyncOp
 from penguwatch.drivers.simkl.payloads import batch_key as payload_batch_key, merge_payloads
-from tests.simkl_helpers import simkl_engine
 
 HIST = f"{SIMKL_BASE_URL}/sync/history"
 HIST_REMOVE = f"{SIMKL_BASE_URL}/sync/history/remove"
@@ -22,15 +19,8 @@ RATE = f"{SIMKL_BASE_URL}/sync/ratings"
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "batch.db"))
-    await repo.initialize([ServiceConfig(id="apple_tv", name="Apple TV+", monthly_cost=9.99, aliases=["Apple TV+"])])
-    client = SimklClient(client_id="cid", access_token="tok")
-    client.retry_base_delay = 0
-    sync = simkl_engine(client, repo)
-    yield repo, client, sync
-    await client.aclose()
-    await repo.close()
+async def env(make_sync_env):
+    return await make_sync_env("batch.db")
 
 
 def ep(sid, number=1):

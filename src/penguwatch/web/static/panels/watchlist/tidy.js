@@ -2,7 +2,7 @@
 // feed the Library's button and the note on Up Next ("tidy-counts" on the bus).
 import { api } from "../../js/api.js";
 import { emit } from "../../js/bus.js";
-import { refreshAfterChange, registerLoader } from "../../js/data.js";
+import { refreshAfterChange, registerLateLoader } from "../../js/data.js";
 import { register } from "../../js/dispatch.js";
 import { libraryLabel } from "../../js/drivers.js";
 import { onModalClose, openModal } from "../../js/modal.js";
@@ -123,8 +123,8 @@ async function renderTidy() {
             if (r.kind === "sequel") {
               const sq = r.sequel;
               const when = r.state === "available"
-                ? `<span class="badge quiet st-good">${icon("ok")}${sq.year || ""} · not in library</span>`
-                : `<span class="badge quiet st-busy">${icon("clock")}${sq.year ? `Coming ${sq.year}` : "Announced"}</span>`;
+                ? `<span class="badge quiet st-good">${icon("ok")}${esc(sq.year || "")} · not in library</span>`
+                : `<span class="badge quiet st-busy">${icon("clock")}${sq.year ? `Coming ${esc(sq.year)}` : "Announced"}</span>`;
               return `<label class="review-row">
                 <input type="checkbox" class="tidy-ret-check" value="" data-key="${esc(r.key)}"
                   data-sequel='${esc(JSON.stringify({ ids: sq.ids || {}, title: sq.title, parent_id: r.show.id }))}'>
@@ -169,4 +169,4 @@ async function renderTidy() {
   }
 }
 
-registerLoader(loadTidyCounts);
+registerLateLoader(loadTidyCounts);

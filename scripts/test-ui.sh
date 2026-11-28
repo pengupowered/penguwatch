@@ -11,6 +11,9 @@
 #   PENGUWATCH_TEST_TIMEOUT=<s>     podman kills the container after this long (default 1800).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# A run whose containers dump core fails (scripts/lib-crash-check.sh).
+. "$ROOT/scripts/lib-crash-check.sh"
+crash_check_begin
 BASE="${UI_RUNNER_BASE:-localhost/ui-test-runner:1}"
 
 # One browser run may take 600 s (test_ui_smoke.py: the demo run checks 17 themes and every skin), so the hang guard
@@ -50,9 +53,10 @@ memory="${PENGUWATCH_TEST_MEMORY:-3g}"
 # --memory, --memory-swap       caps runaway browsers; swap equal to memory means no swap.
 # --pids-limit                  caps processes/threads (browsers fork many).
 # --shm-size                    /dev/shm for the browser's renderer; the 64m default is tight.
+# --cpu-shares (TEST_CPU_ARGS)  a low CPU weight: the live apps on the host come first when it is busy.
 # --timeout                     podman itself kills the container after this long, also when this script was killed
 #                               (a killed `podman run` leaves its container running otherwise).
-exec podman run --rm \
+crash_check_run podman run --rm \
     --timeout "${PENGUWATCH_TEST_TIMEOUT:-1800}" \
     --network none \
     --cap-drop=ALL \
@@ -62,5 +66,6 @@ exec podman run --rm \
     --memory "$memory" --memory-swap "$memory" \
     --pids-limit 1024 \
     --shm-size 512m \
+    "${TEST_CPU_ARGS[@]}" \
     "${mounts[@]}" \
     "$built" "${cmd[@]}" "$@"

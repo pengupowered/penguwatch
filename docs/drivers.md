@@ -205,6 +205,7 @@ driver is built.
 | `secret_state_keys` | yes | The `app_state` keys that hold credentials, without the namespace; `()` for none. They are left out of backups and exports (`api/exports.py` builds the full keys with `state_key(name, key)`). Store credentials only under `state_key(name, key)` (`driver.<name>.<key>`). |
 | `env_options` | no | Tuple of `(environment variable, option name)` pairs: a variable that is set overrides that field of the options (SIMKL's `SIMKL_CLIENT_ID`). Read by `config.py`. |
 | `settings` | no | Tuple of `DriverSetting(field, section, label, effect, unit=None, live=True)`: the options of `options_model` the Settings tab shows (keyed `<driver>.<field>`, grouped under the driver's label; `section` is `sync` or `advanced`). Type, range and default come from the field, so the range lives in one place. `live=False` marks an option read once when the driver is built ("applies after a restart"). A test fails for a field of the model that is neither here nor in `not_on_page`. |
+| `settings` for sync | no | A driver with an account makes its options model inherit `SyncOptions` (`drivers/sync_options.py`: the pull intervals, the idle limit and the "How aggressive" pace with its four single numbers), puts `sync_settings("<Service>")`'s rows in `settings` and gives its library class `SyncPacing`: the engine and the worker then read `library.pace` and the intervals with no knowledge of the driver. The stored keys are `<driver>.sync_pace` and so on. |
 | `not_on_page` | no | `{field: reason}` for options the tab must not show (SIMKL's `client_id` and `access_token`: credentials). |
 | `legacy_defaults` | no | The defaults the option had before the Settings tab, for the one-time import (only where they differ from the model's). |
 | `health_url` | no | A URL `penguwatch doctor` fetches to say whether the service is reachable. |
@@ -246,6 +247,9 @@ but the API calls it on every catalogue before using it: say `False` while a key
   `detailed` is accepted for catalogues whose search gives less than the details; ignore it when it does not apply.
 - `title(media_type, ids) -> Optional[Title]`: the full details, looked up by the driver's own id (`ids[key_provider]`);
   `media_type` is `None` when the type is not known. `None` when the title is not found or is a type the driver lacks.
+  Fill `Title.released_on` (`YYYY-MM-DD`: a movie's release date, a series' first air date) when the service says; leave
+  it `None` for an unannounced title, never a guess. PenguWatch's "Not out yet" badge, the sorts and Tonight's Pick
+  read it (`penguwatch.release`), and a catalogue that gives a total but no date leaves every episode un-aired.
 - `episodes(media_type, ids) -> Optional[List[Episode]]`: airing order, by season and number (season 0 is specials);
   `None` when it could not be fetched (so it is tried again later), `[]` when none are known.
 - `related(media_type, ids) -> Optional[List[RelatedTitle]]`: direct sequels; `[]` when the service has no such thing.
@@ -274,7 +278,10 @@ A library driver whose `remote` is `False` has no account: its methods do nothin
 **`schedule` (`ScheduleProvider`)**: `upcoming() -> List[ScheduledEpisode]`, episodes airing soon. The engine keeps the
 ones for titles in the library, matching by the first entry of `ids`, so put the driver's own id first. Do not make more
 requests than the service tolerates: TVmaze's schedule asks about at most `schedule_max_titles` titles per run and stops
-after three failures.
+after three failures. SIMKL's reads two public calendar files per run (a stored copy, `If-None-Match`, no request within
+the file's `max-age`) and sets `calendar_driven` and `complete` on itself: with `calendar_driven` and a complete read in
+the last day, the engine fetches a watched title's episode list every 3 days instead of every 20 hours, and fetches one
+at once when an entry shows an episode the stored list lacks or one on another day.
 
 **`discovery` (`DiscoveryProvider`)**: `key_provider` (the id a seed title needs), `ready()`,
 `trending(media_type, interval)` (`interval`: `today`, `week`, `month`) and `recommendations(media_type, ids)` returning
@@ -295,7 +302,15 @@ Raise `SyncError(kind, message, permanent=False)` (`drivers/base.py`) from a lib
 | `duplicate` | The service already has it. | The op counts as done: the outbox row is deleted. |
 | `transient` | Try later: rate limit, server error, network. | Backs the row off and retries; a batch is backed off together. |
 | `rejected` | The service refused it. `permanent=True` when retrying cannot help. | Backs off and retries; a permanent refusal is dropped after three attempts. |
+| `too_large` | (`pull` only) the driver read every part of the library it could and refused the ones whose reply was over its size limit. It raises this at the END of `pull`, after yielding the parts it read, and yields no listing (`listing=True`) for a part it did not read, so nothing counts as removed. | Applies what was yielded, does not store the cursor (the refused parts are read again next time), does the upkeep, then fails the sync with `message` (kept to 600 characters). |
 | `unbatchable` | (`push` only) the ops cannot share a request. | The engine sends them one by one. |
+
+A driver's HTTP client follows redirects and reads bodies through `penguwatch.drivers.guard` (`fetch`): same host only, at
+most three, and a body is streamed and counted after decompression against a limit. Its error for a reply over the limit
+also derives from `guard.TooLargeReply` (test it with `isinstance`, never `except`), which carries the call's `group`,
+`limit_bytes`, a safe description (`what`) and the setting that raises the limit; `telemetry.reply_too_large(error)` puts
+it on the System tab. A catalogue that offers `episode_limit_bytes()` gets its refused episode lists retried at once when
+that limit rises.
 
 A catalogue or schedule method may raise any exception: the engine logs it and treats the title as not found, or the
 schedule as empty, for that run. Raise your own error type (`TvmazeError`) from the client and let `get(..., missing_ok=True)`
@@ -327,15 +342,17 @@ with an upper bound.
 
 A driver that reports a rating declares a `BuiltinRatingSource(id, name, label, column=None, votes_column=None,
 scale_min=0, scale_max=10, decimals=1, show_on_cards=True)` in `rating_sources` and puts the value on the title:
-`Title.ratings = {"<id>": RatingReading(value, votes=None, fallback=False)}`. A `fallback` reading only fills a title
-that has no value yet.
+`Title.ratings = {"<id>": RatingReading(value, votes=None, fallback=False, source=None)}`. A `fallback` reading only
+fills a title that has no value yet (or one an earlier stand-in filled). `source` says whose score the reading really is
+when the source holds a stand-in (SIMKL puts an anime's MyAnimeList score in the IMDb source with `source="mal"`;
+a real IMDb reading says `"imdb"`): it is stored as `shows.imdb_rating_source` and the card says "MAL" instead of "IMDb".
 
 - **With a column** (SIMKL's `simkl_rating` and `imdb_rating`): `column` names a column of `shows` that holds the value.
   The columns exist from the first migrations and are storage only; a new driver should not add one.
 - **Without a column** (`column=None`, TVmaze): the value goes to `title_ratings`, like a custom rating source, but the
   source is built in: listed read-only in `/api/rating-sources` and filled by its driver, never imported or edited.
-  `store_ratings` (`sync/enrich.py`) writes it whenever the title's details are fetched. Put the link to the title's page
-  on the service in `Title.extra["url"]` (`sync/titles.py` stores it with the value). The source exists only while a
+  `store_ratings` (`sync/details.py`) writes it whenever the title's details are fetched. Put the link to the title's page
+  on the service in `Title.extra["url"]` (`neutral/titles.py` stores it with the value). The source exists only while a
   config names the driver (`stored_builtin_specs`), and its id may not be taken by a custom source (`RESERVED_IDS`).
 
 ### Showing a credit

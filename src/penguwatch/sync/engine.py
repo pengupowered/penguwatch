@@ -19,14 +19,14 @@ import logging
 import time
 import uuid
 from datetime import timedelta
-from typing import Any, Dict, Optional, Sequence
+from typing import Any, Dict, Iterable, Optional, Sequence
 
-from penguwatch import telemetry
+from penguwatch import clock, telemetry
 from penguwatch.db.repository import DatabaseRepository
-from penguwatch.drivers.base import LOCAL_ID, SyncError, state_key
+from penguwatch.drivers.base import LOCAL_ID, SYNC_TRIGGER, SyncError, state_key
 from penguwatch.observability import redact
 from penguwatch.sync.actions import ActionsMixin
-from penguwatch.sync.enrich import EnrichMixin, _iso, _older_than, _utcnow
+from penguwatch.sync.enrich import EnrichMixin
 from penguwatch.sync.pull import PullMixin
 from penguwatch.sync.push import PushMixin
 
@@ -46,6 +46,13 @@ class SyncEngine(PullMixin, EnrichMixin, PushMixin, ActionsMixin):
         self.schedules = list(schedules)
         self._sync_lock = asyncio.Lock()
         self._push_lock = asyncio.Lock()
+        # The per-title upkeep (details, episode lists, the schedule) has a lock of its own, so a pull and "Sync now"
+        # never wait for it. One upkeep runs and one more may wait; a request that finds one waiting adds its titles to
+        # it and returns.
+        self._upkeep_lock = asyncio.Lock()
+        self._upkeep_waiting = False
+        self._pending_touched: set = set()
+        self._pending_full = False
         self.kick = asyncio.Event()  # set when the outbox has new work
         self.last_result: Dict[str, Any] = {}
         self.on_run = None  # callback(trigger, started_unix, result) for telemetry
@@ -97,12 +104,24 @@ class SyncEngine(PullMixin, EnrichMixin, PushMixin, ActionsMixin):
         return msg
 
     @telemetry.traced("sync.run", lambda self, *a, trigger="scheduled", **k: {"trigger": trigger})
-    async def sync(self, force_full: bool = False, deep: bool = True, trigger: str = "scheduled") -> Dict[str, Any]:
-        """Push pending changes, then pull what changed in the library, then refresh metadata."""
+    async def sync(self, force_full: bool = False, deep: bool = True, trigger: str = "scheduled",
+                   upkeep: str = "inline") -> Dict[str, Any]:
+        """Push pending changes, then pull what changed in the library (under the sync lock), then refresh metadata
+        (under the upkeep lock, after the sync lock is released). `upkeep`: "inline" waits for the refresh and adds
+        its counts to the result; "defer" leaves it to the caller (`run_upkeep()`), so a person's Sync now returns
+        after the pull."""
+        token = SYNC_TRIGGER.set(trigger)  # the driver reads it (a person's Sync now retries what was refused)
+        try:
+            return await self._sync(force_full, deep, trigger, upkeep)
+        finally:
+            SYNC_TRIGGER.reset(token)
+
+    async def _sync(self, force_full: bool, deep: bool, trigger: str, upkeep: str = "inline") -> Dict[str, Any]:
         if not self.library.is_connected():
             return {"status": "skipped", "reason": "not_authenticated"}
+        due_upkeep = None
         async with self._sync_lock:
-            started = _utcnow()
+            started = clock.utc_now()
             result: Dict[str, Any] = {"status": "success"}
             previous_error = await self.get_state("last_error")
             # A first full sync (nothing synced before) would raise an event per title: one summary instead
@@ -117,22 +136,18 @@ class SyncEngine(PullMixin, EnrichMixin, PushMixin, ActionsMixin):
                 else:
                     result["pushed"] = 0
                     pull = {"mode": "none", "updated": 0, "removed": 0, "touched_ids": []}
+                partial = pull.pop("partial_error", None)  # a part of the library the driver did not read
                 result.update({k: v for k, v in pull.items() if k != "touched_ids"})
-                if deep:
-                    touched = pull.get("touched_ids") or []
-                    if touched:
-                        await self.enrich_titles(touched, limit=500 if pull["mode"] == "full" else 80)
-                    result["enriched"] = await self.enrich_titles(limit=25)
-                    result["episode_lists"] = await self.refresh_episode_lists()
-                    result["sequel_checks"] = await self.refresh_sequels()
-                    if _older_than(await self.repository.get_state("schedule_last_sync"), timedelta(hours=6)):
-                        result["schedule"] = await self.sync_upcoming_schedule()
+                if deep:  # the upkeep follows, outside this lock (a part that stays unread does not stop it)
+                    due_upkeep = (pull.get("touched_ids") or [], pull["mode"] == "full")
+                if partial is not None:  # after the upkeep: a part that stays unread must not stop that too
+                    raise partial
                 await self.set_last_error(None)
             except SyncError as e:
                 if e.kind == "auth":
                     msg = await self._auth_failed(e)
                 else:
-                    msg = e.message[:300]
+                    msg = e.message[:600 if e.kind == "too_large" else 300]  # it says what to do: all of it is kept
                     await self.set_last_error(msg)
                 result = {"status": "error", "error": msg}
             except Exception as e:
@@ -150,11 +165,11 @@ class SyncEngine(PullMixin, EnrichMixin, PushMixin, ActionsMixin):
                     self.repository.emit("library.imported", {"count": added})
             outbox = await self.repository.get_outbox()
             result["awaiting_approval"] = sum(1 for o in outbox if not o["approved"])
-            now = _iso(_utcnow())
+            now = clock.iso(clock.utc_now())
             if result.get("status") == "success":
                 await self.repository.set_state(self.state_key("last_sync"), now)
             result["timestamp"] = now
-            result["duration_s"] = round((_utcnow() - started).total_seconds(), 1)
+            result["duration_s"] = round((clock.utc_now() - started).total_seconds(), 1)
             result["synced_shows"] = result.get("updated", 0)
             self.last_result = result
             if result.get("status") == "error" and result.get("error") != previous_error:  # a new failure, not a retry
@@ -166,4 +181,47 @@ class SyncEngine(PullMixin, EnrichMixin, PushMixin, ActionsMixin):
                 except Exception:
                     pass
             logger.info(f"{self.library.label} sync finished: {result}")
-            return result
+        if due_upkeep is not None:
+            if upkeep == "defer":
+                self._pending_touched.update(due_upkeep[0])
+                self._pending_full = self._pending_full or due_upkeep[1]
+            else:
+                try:
+                    result.update(await self.run_upkeep(*due_upkeep))
+                except Exception as e:  # as a failure of the sync itself, as when it ran inside it
+                    logger.error(f"{self.library.label} upkeep failed: {e}", exc_info=True)
+                    await self.set_last_error(str(e)[:300])
+                    result.update(status="error", error=str(e)[:300])
+        return result
+
+    async def run_upkeep(self, touched: Iterable[int] = (), full: bool = False) -> Dict[str, Any]:
+        """The per-title refresh: the schedule (every 6 h), details of the titles the pull brought in and of those
+        that are due, episode lists. One runs at a time (`_upkeep_lock`); one more may wait, and a call that finds one
+        waiting only adds its titles to it ({"upkeep": "queued"}). The counts it returns are the sync result's
+        `enriched`, `episode_lists`, `schedule`; `sequel_checks` stays, as 0 (sequels come with the details)."""
+        self._pending_touched.update(touched)
+        self._pending_full = self._pending_full or full
+        if self._upkeep_waiting:
+            return {"upkeep": "queued"}
+        self._upkeep_waiting = True
+        try:
+            async with self._upkeep_lock:
+                self._upkeep_waiting = False
+                return await self._upkeep()
+        finally:
+            self._upkeep_waiting = False
+
+    async def _upkeep(self) -> Dict[str, Any]:
+        touched, full = sorted(self._pending_touched), self._pending_full
+        self._pending_touched, self._pending_full = set(), False
+        pace = self.pace
+        out: Dict[str, Any] = {}
+        # The schedule first: it flags the titles whose list has something new, and those are fetched below
+        if clock.older_than(await self.repository.get_state("schedule_last_sync"), timedelta(hours=6)):
+            out["schedule"] = await self.sync_upcoming_schedule()
+        if touched:
+            await self.enrich_titles(touched, limit=pace.new_titles_full if full else pace.new_titles_delta)
+        out["enriched"] = await self.enrich_titles(limit=pace.details_per_pass)
+        out["episode_lists"] = await self.refresh_episode_lists()
+        out["sequel_checks"] = 0
+        return out

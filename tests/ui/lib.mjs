@@ -149,6 +149,15 @@ export async function createContext({ base, outDir, variant }) {
   const waitCount = (sel, n) => until((s, k) => document.querySelectorAll(s).length === k, sel, n);
   // at least n matches (a panel's cards or rows have rendered)
   const waitSome = (sel, n = 1) => until((s, k) => document.querySelectorAll(s).length >= k, sel, n);
+  // The Library list has caught up with a change of filter or search: the search box's debounce has run (data-applied is
+  // the text the list reflects) and no fetch is waiting to be drawn (aria-busy). A card editor opened before this holds
+  // can be thrown away by the re-draw; opened after it, nothing is pending that could.
+  const libraryIdle = () => until(() => { const box = document.getElementById("watchlist-search"); return box.dataset.applied === box.value && !document.getElementById("shows-container").hasAttribute("aria-busy"); });
+  // Types into the Library search box in one go (empty clears it) and waits until the list reflects it.
+  const setSearch = async (text) => {
+    await page.$eval("#watchlist-search", (i, t) => { i.value = t; i.dispatchEvent(new Event("input", { bubbles: true })); }, text);
+    await libraryIdle();
+  };
   const modalOpen = (id) => page.$eval(`#${id}`, (m) => m.classList.contains("active"));
   const eq = (what, got, want) => { stats.assertions++; if (got !== want) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
   const ok = (what, cond) => { stats.assertions++; if (!cond) throw new Error(what); };
@@ -315,7 +324,7 @@ export async function createContext({ base, outDir, variant }) {
   const ctx = {
     browser, firefox, page, base, outDir, variant, problems, dialogs, stats, report,
     PHONE, DESKTOP, SHOTS, LOOK_KEY, MODE_KEY, FX_KEY, OLD_THEME_KEY, THEMES, THEME_NAMES, SKINS, BROWSER_HOST, systemTheme, fs, path, loopback,
-    sleep, frames, layoutSettled, until, text, count, shown, visible, click, waitText, waitCount, waitSome, modalOpen, eq, ok, dialogKeys, tabStaysIn,
+    sleep, frames, layoutSettled, until, libraryIdle, setSearch, text, count, shown, visible, click, waitText, waitCount, waitSome, modalOpen, eq, ok, dialogKeys, tabStaysIn,
     noOldLabels, tabsOf, panelOrder, pageReady, goTab, phone, sticksOut, noSideScroll, themeNow, lookNow, stored, storedMode, storedLook, menuOpen, pickInMenu, pickMode, pickLook, flipMode, setTheme, tokenNow, readMenu, fxNow,
     shot, snap, signInWithToken, expectRefusals, expectStatus, resetPage, step,
   };

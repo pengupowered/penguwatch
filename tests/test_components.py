@@ -228,7 +228,7 @@ async def test_shutdown_order(monkeypatch):
     monkeypatch.setattr("penguwatch.telemetry.sample_loop", lambda container: asyncio.sleep(3600))
     monkeypatch.setenv("PENGUWATCH_NOTIFY_URL", "http://127.0.0.1:9/topic")
     async with main.lifespan(main.app):
-        assert len(tasks) == 4  # sync worker, notification worker, webhook airs-today check, telemetry sampler
+        assert len(tasks) == 5  # sync worker, air-time waker, notification worker, webhook airs-today check, telemetry sampler
 
     assert [label for label, _ in events] == ["outbox flushed", "client closed", "repository closed", "last log line",
                                               "telemetry flushed"]

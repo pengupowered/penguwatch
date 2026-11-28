@@ -64,6 +64,10 @@ display:
   # A theme's subtle background animation (Synthwave's), for browsers that have not switched it in the theme menu. Never
   # runs when the system asks for reduced motion.
   effects: true
+  # The tabs on the bottom bar of a phone, in order, by their address (#/<route>): one to four of upnext, optimizer,
+  # library, ratings, discover, pick, schedule, services, insights, history, system, settings. "More" is always
+  # last and holds the rest. A name that is no tab is dropped (the log says so).
+  phone_tabs: [upnext, optimizer, library]
 
 mcp:
   # The read-only MCP endpoint (POST /mcp): lets an AI assistant such as Claude ask what is up next, what to

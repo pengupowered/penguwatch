@@ -3,6 +3,7 @@
 import json
 from typing import Any, List, Optional, Sequence, Tuple
 
+from penguwatch.catalog import anime_default
 from penguwatch.models import ServiceConfig
 from penguwatch.servicematch import match_service
 from penguwatch.db.prices import record_price
@@ -71,6 +72,46 @@ async def seed_services(db, services: Sequence[ServiceConfig], *, user_edited: b
     return added
 
 
+async def refresh_untouched(db, catalog: Sequence[ServiceConfig]) -> List[str]:
+    """Bring the refreshable fields (catalog.REFRESHED_FIELDS) of never-edited catalogue services up to the
+    catalogue. Returns the ids changed,
+    sorted. The caller holds the write lock and commits."""
+    changed: List[str] = []
+    for svc in catalog:
+        row = await (await db.execute(
+            "SELECT name, aliases_json, titles_json, includes_json FROM services WHERE id = ? AND user_edited = 0",
+            (svc.id,))).fetchone()
+        if row is None:
+            continue
+        new = (svc.name, json.dumps(svc.aliases), json.dumps(svc.titles), json.dumps(svc.includes))
+        old = (row[0], row[1] or "[]", row[2] or "[]", row[3] or "[]")
+        # compare decoded lists so formatting differences in stored JSON do not count as a change
+        same = (old[0] == new[0] and all(json.loads(o) == json.loads(n) for o, n in zip(old[1:], new[1:])))
+        if same:
+            continue
+        await db.execute(
+            "UPDATE services SET name = ?, aliases_json = ?, titles_json = ?, includes_json = ? WHERE id = ?",
+            (*new, svc.id))
+        changed.append(svc.id)
+    return sorted(changed)
+
+
+async def mark_unlisted_services_edited(db, listed_ids: Optional[Sequence[str]]) -> None:
+    """Marks as edited by the user every service not in `listed_ids` (the catalogue's ids); None means there is no
+    catalogue to compare with, so every service counts as the user's. For the one-time settings import, inside its
+    transaction."""
+    if listed_ids is None or not listed_ids:
+        await db.execute("UPDATE services SET user_edited = 1")
+        return
+    marks = ", ".join("?" for _ in listed_ids)
+    await db.execute(f"UPDATE services SET user_edited = 1 WHERE id NOT IN ({marks})", tuple(listed_ids))
+
+
+async def services_table_empty(db) -> bool:
+    """Whether no service is stored yet (the one-time settings import seeds the catalogue then)."""
+    return (await (await db.execute("SELECT COUNT(*) FROM services")).fetchone())[0] == 0
+
+
 class ServicesMixin:
     # --- Services Operations ---
 
@@ -105,9 +146,16 @@ class ServicesMixin:
         r = await cursor.fetchone()
         return self._row_to_service(r) if r else None
 
+    async def count_edited_services(self) -> int:
+        """How many services are marked edited by the user (a release's catalogue never refreshes them)."""
+        db = await self.read_connection()
+        return (await (await db.execute("SELECT COUNT(*) FROM services WHERE user_edited = 1")).fetchone())[0]
+
     async def default_anime_service(self) -> Optional[str]:
-        """'crunchyroll' if that service is configured, else None."""
-        return "crunchyroll" if await self.get_service("crunchyroll") else None
+        """The catalogue's default anime service (catalog/services.yaml `anime_default:`) if it is configured, else
+        None."""
+        service_id = anime_default().service_id
+        return service_id if await self.get_service(service_id) else None
 
     async def upsert_service(self, svc: ServiceConfig):
         """Adds or replaces a service (POST /api/services, the Services tab's add and edit). A new service, or a change

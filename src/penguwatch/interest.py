@@ -125,11 +125,18 @@ def _label_of(column: str) -> str:
     return next((s.label for s in BUILTIN_SOURCES if s.id == source), column)
 
 
+def rating_label(show: Show) -> str:
+    """"IMDb", or the name of the source that stands in for it (Show.imdb_rating_source: "mal", ...) in capitals."""
+    source = show.imdb_rating_source
+    return source.upper() if source and source != "imdb" else "IMDb"
+
+
 def _quality_reason(show: Show) -> Optional[str]:
     if show.imdb_rating:
+        label = rating_label(show)
         if show.imdb_votes:
-            return f"IMDb {show.imdb_rating:.1f} ({_format_votes(show.imdb_votes)} votes)"
-        return f"IMDb {show.imdb_rating:.1f}"
+            return f"{label} {show.imdb_rating:.1f} ({_format_votes(show.imdb_votes)} votes)"
+        return f"{label} {show.imdb_rating:.1f}"
     if show.simkl_rating:
         return f"{_label_of('simkl_rating')} {show.simkl_rating:.1f}"
     return None

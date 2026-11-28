@@ -11,7 +11,6 @@ import pytest
 from penguwatch import pick
 from penguwatch.api.discover import recommendation_seeds
 from penguwatch.config import OptimizerConfig
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.interest import build_profile, score
 from penguwatch.models import Priority, ServiceConfig, Show, ShowStatus
 from penguwatch.optimizer.engine import SubscriptionOptimizer
@@ -71,20 +70,18 @@ def show(row) -> Show:
     title, svc, who, status, prio, imdb, votes, total, aired, watched, ended, genres, mine, key = row
     return Show(title=title, service_id=svc, household=WHO[who], status=ShowStatus(status), priority=Priority(prio),
                 imdb_rating=imdb, imdb_votes=votes, total_episodes=total, aired_episodes=aired,
-                watched_episodes=watched, is_ended=ended, genres=genres, user_rating=mine, runtime_minutes=45,
+                watched_episodes=watched, is_ended=ended, genres=genres, user_rating=mine, runtime_minutes=45, year=2020,
                 ids={"simkl": key})
 
 
 @pytest.fixture
-async def library(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "golden.db"))
-    await repo.initialize(SERVICES)
+async def library(make_repo):
+    repo = await make_repo("golden.db", SERVICES)
     repo.set_household_members(["person1", "person2"])  # as the settings component does
     for row in LIBRARY:
         await repo.upsert_show(show(row))
     plan = await SubscriptionOptimizer(repository=repo, config=OptimizerConfig(), value_window_days=90).calculate_plan()
     shows = await repo.get_shows()
-    await repo.close()
     return plan, shows
 
 

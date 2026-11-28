@@ -11,6 +11,14 @@ To update: `git pull`, then `docker compose up -d --build`. Database migrations 
 Going back to an older version means restoring the backup you took before the update: an older version does not know the
 settings stored in the database and reads `config.yaml` again ([Configuration](configuration.md#the-one-time-import)).
 
+**Memory cap.** The compose files limit the container to 1.5 GB (`mem_limit` and `memswap_limit`, both
+`${PENGUWATCH_MEMORY_LIMIT:-1536m}`; the app itself uses about 100 MB). It is a default you can change: put
+`PENGUWATCH_MEMORY_LIMIT=2g` in `.env`, or edit or remove the two lines. The System tab's **Memory** tile and `/metrics`
+show the usage against the cap (below). With Docker Compose the two equal values mean no swap. podman-compose 1.0.6
+passes only `mem_limit` (as `-m`) and ignores `memswap_limit`, so under it the container may also use as much swap as
+the cap; for no swap there, add `--memory-swap` to the `podman run` yourself, or recreate the container with
+`podman run -m 1536m --memory-swap 1536m ...`.
+
 With rootless Podman, `systemctl --user enable podman-restart.service` (with `loginctl enable-linger`) brings the
 container back after a reboot.
 
@@ -53,14 +61,24 @@ database brings back every setting and their versions; an older `config.yaml` be
 
 ## Monitoring
 
-* **System tab** (`#/system`, or `g` then `y`): version, uptime, sync health and history, API latency per route, upstream
-  call counts and errors, database size, and a warning while no access token is set.
+* **System tab** (`#/system`, or `g` then `y`): version, uptime, memory against the container's cap, sync health and
+  history, API latency per route, upstream call counts and errors, database size, a warning while no access token is set
+  (or while it is shorter than 20 characters), and, when there are any, the **Replies over the limit** card: the SIMKL or
+  TVmaze answers PenguWatch refused as too large (which call, which title, the limit, and the setting to raise;
+  [Configuration](configuration.md)). The **Memory** tile reads the container's cgroup (cgroup v2): usage is
+  `memory.current` minus the inactive file cache, the number `podman stats` shows, and the tile gives it as "93 MB of
+  1.5 GB" with a bar that turns amber from 75 % and red from 90 %, and the peak (`memory.peak`). Outside a container, or
+  where those files cannot be read, it shows the process's resident memory and "no cap". `GET /api/system` has the same
+  in `memory` (`used_bytes`, `limit_bytes` (null: no cap), `peak_bytes` (null: unknown), `source`: `cgroup` or
+  `process`) next to `rss_bytes`, which stays.
 * **Health:** `/api/health` (open, the process is up) and `/api/health/ready` (the database answers). Point an uptime
   monitor at the first.
 * **Prometheus:** `/metrics` (needs the token when one is set). Suggested alerts: sync age
   (`penguwatch_library_last_sync_age_seconds`), failing outbox items (`penguwatch_outbox_items{state="failing"}`), any
   5xx, `penguwatch_webhook_deliveries_total{outcome="failed"}` or `"dropped"` growing, and
-  `penguwatch_webhook_queue_depth`.
+  `penguwatch_webhook_queue_depth`. Memory: `penguwatch_process_resident_memory_bytes`, and in a container
+  `penguwatch_container_memory_used_bytes` against `penguwatch_container_memory_limit_bytes` (left out while there is
+  no cap).
 * **Request ids:** every response carries `X-Request-ID` and `Server-Timing`, and the same id is in the log lines for
   that request. `PENGUWATCH_LOG_FORMAT=json` writes one JSON object per line.
 * The page reports API calls that took two seconds or more in the browser, with the browser's timing breakdown, to the
@@ -77,7 +95,9 @@ on the same host, join its network with a `docker-compose.override.yml` (see `do
   renewals and the daily notification check.
 * **Metrics:** HTTP latency and status per route, upstream calls per service, endpoint and status, sync runs and duration, changes
   pushed and pulled, worker passes and how long since it last woke, event-loop lag, outbox, library, database, login
-  state, memory and CPU.
+  state, memory (process, and the container's usage and cap as `penguwatch.container.memory.used` and `.limit`; the
+  limit is not reported without a cap) and CPU, and MCP tool calls by tool and outcome (`penguwatch.mcp.calls`, which Prometheus names
+  `penguwatch_mcp_calls_total{tool,outcome}`, the same counts as `/metrics`).
 * **Logs:** INFO and above, tied to their trace.
 * **Never exported:** titles, search text (query values are replaced by `REDACTED`), tokens, the calendar key.
   `/login`, `/static`, the health checks and `/metrics` are not traced.

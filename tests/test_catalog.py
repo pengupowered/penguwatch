@@ -4,8 +4,8 @@ import json
 
 import pytest
 
-from penguwatch.catalog import REFRESHED_FIELDS, CatalogError, load_catalog, refresh_untouched
-from penguwatch.db.repository import DatabaseRepository
+from penguwatch.catalog import REFRESHED_FIELDS, CatalogError, load_catalog
+from penguwatch.db.services import refresh_untouched
 from penguwatch.models import ServiceConfig
 
 
@@ -15,16 +15,14 @@ def _svc(**kw):
 
 
 @pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "catalog.db"))
-    await r.initialize([])
+async def repo(make_repo):
+    r = await make_repo("catalog.db")
     async with r.write() as db:
         # user_edited comes from migration 0019; if the column is missing, this test adds it itself
         cols = [row[1] for row in await (await db.execute("PRAGMA table_info(services)")).fetchall()]
         if "user_edited" not in cols:
             await db.execute("ALTER TABLE services ADD COLUMN user_edited INTEGER NOT NULL DEFAULT 0")
-    yield r
-    await r.close()
+    return r
 
 
 async def _seed(repo, svc, edited=False):
@@ -118,3 +116,46 @@ async def test_service_missing_from_table_is_not_added_and_unknown_row_is_left_a
     assert changed == []
     assert [s.id for s in await repo.get_services()] == ["mine"]
     assert (await repo.get_service("mine")).name == "Mine"
+
+
+def test_the_anime_default_service_comes_from_the_catalogue_data(monkeypatch):
+    import penguwatch.catalog as c
+
+    default = c.anime_default()
+    assert default.service_id in {s.id for s in load_catalog()} and default.network
+
+    class Fake:
+        def joinpath(self, _):
+            return self
+
+        def read_text(self, **_):
+            return ("anime_default: {service: sakura, network: Sakura TV}\n"
+                    "services:\n  - id: sakura\n    name: Sakura\n  - id: other\n    name: Other\n")
+
+    monkeypatch.setattr(c.resources, "files", lambda _: Fake())
+    assert c.anime_default() == ("sakura", "Sakura TV")
+
+
+def test_an_anime_default_naming_no_catalogue_service_is_a_catalogue_error(monkeypatch):
+    import penguwatch.catalog as c
+
+    class Fake:
+        def joinpath(self, _):
+            return self
+
+        def read_text(self, **_):
+            return "anime_default: {service: ghost, network: G}\nservices:\n  - id: a\n    name: A\n"
+
+    monkeypatch.setattr(c.resources, "files", lambda _: Fake())
+    with pytest.raises(CatalogError):
+        c.anime_default()
+
+
+async def test_default_anime_service_follows_the_catalogue(repo, monkeypatch):
+    import penguwatch.db.services as db_services
+    from penguwatch.catalog import AnimeDefault
+
+    assert await repo.default_anime_service() is None  # the default service is not configured here
+    await repo.upsert_service(_svc(id="sakura", name="Sakura"))
+    monkeypatch.setattr(db_services, "anime_default", lambda: AnimeDefault("sakura", "Sakura TV"))
+    assert await repo.default_anime_service() == "sakura"

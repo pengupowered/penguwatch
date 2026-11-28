@@ -96,6 +96,12 @@ async def test_tonights_pick_refuses_unknown_arguments(library):
     assert body["error"]["code"] == protocol.INVALID_PARAMS and "high" not in body["error"]["message"]
 
 
+async def test_search_library_finds_a_title_by_its_initials(library):
+    await library.repository.upsert_show(Show(title="Saturday Night Live", ids={"simkl": 5767}))
+    assert [t["title"] for t in (await data(library, "search_library", {"query": "snl"}))["titles"]] == ["Saturday Night Live"]
+    assert (await data(library, "search_library", {"query": "sn"}))["titles"] == []  # whole initials only
+
+
 async def test_search_library_finds_titles_in_the_library(library):
     out = await data(library, "search_library", {"query": "sever"})
     assert [t["title"] for t in out["titles"]] == ["Severance"]
@@ -321,3 +327,55 @@ async def test_up_next_total_is_the_real_count_beyond_the_apis_cap(library):
         await library.repository.upsert_show(Show(title=f"Bulk {n}", status=ShowStatus.WATCHING, media_type=MediaType.SHOW))
     out = await data(library, "up_next", {"limit": 60})
     assert out["total"] == 67 and out["shown"] == 60
+
+
+async def test_titles_say_whether_they_are_out(library):
+    repo = library.repository
+    later = await repo.upsert_show(Show(title="Later Show", year=2027, released_on="2999-10-01", imdb_rating=9.9,
+                                        imdb_rating_source="mal", ids={"simkl": 9901}))
+    by_name = await data(library, "title", {"name": "Later Show"})
+    assert by_name["is_released"] is False and by_name["released_on"] == "2999-10-01" and by_name["imdb_source"] == "mal"
+    severance = await data(library, "title", {"name": "Severance"})
+    assert severance["is_released"] is True and "released_on" not in severance and "imdb_source" not in severance
+    found = await data(library, "search_library", {"query": "Later"})
+    assert [(t["title"], t["is_released"]) for t in found["titles"]] == [("Later Show", False)]
+    up = await data(library, "up_next")
+    assert all(row["is_released"] is True for row in up["up_next"])
+    assert later  # not Tonight's Pick material while it is not out
+    for _ in range(30):
+        assert (await data(library, "tonights_pick", {"only_active_services": False}))["pick"]["title"] != "Later Show"
+
+
+async def test_released_only_leaves_out_titles_that_are_not_out(library):
+    repo = library.repository
+    await repo.upsert_show(Show(title="Later Show", year=2027, released_on="2999-10-01", status=ShowStatus.WATCHING,
+                                ids={"simkl": 9902}))
+    everything = await data(library, "search_library", {"query": "Later"})
+    only = await data(library, "search_library", {"query": "Later", "released_only": True})
+    assert [t["title"] for t in everything["titles"]] == ["Later Show"] and only["matches"] == 0
+    assert (await data(library, "search_library", {"query": "Severance", "released_only": True}))["matches"] == 1
+    up = await data(library, "up_next")
+    up_out = await data(library, "up_next", {"released_only": True})
+    assert "Later Show" in [r["title"] for r in up["up_next"]]
+    assert "Later Show" not in [r["title"] for r in up_out["up_next"]] and up_out["total"] == up["total"] - 1
+    for name in ("up_next", "search_library"):
+        schema = next(t for t in tools.TOOLS if t.name == name).input_schema
+        assert schema["properties"]["released_only"]["type"] == "boolean" and "released_only" not in schema.get("required", [])
+    assert (await call(library, "up_next", {"released_only": "maybe"}))["error"]["code"] == protocol.INVALID_PARAMS
+
+
+async def test_every_tool_call_is_counted_for_metrics_and_for_opentelemetry(library, monkeypatch):
+    """/metrics (penguwatch_mcp_calls_total) and OpenTelemetry (penguwatch.mcp.calls) count the same calls, by a fixed tool
+    name and outcome: an unknown tool is "unknown", never the caller's text."""
+    from penguwatch import telemetry
+    from penguwatch.observability import metrics
+    seen = []
+    monkeypatch.setattr(telemetry.MCP_CALLS, "add", lambda n, attrs: seen.append((n, attrs)))
+    before = dict(metrics.mcp_count)
+    await data(library, "up_next")
+    await call(library, "no_such_tool_secret_text", {})
+    await call(library, "up_next", {"limit": "many"})
+    assert seen == [(1, {"tool": "up_next", "outcome": "ok"}), (1, {"tool": "unknown", "outcome": "error"}),
+                    (1, {"tool": "up_next", "outcome": "error"})]
+    delta = {k: v - before.get(k, 0) for k, v in metrics.mcp_count.items() if v != before.get(k, 0)}
+    assert delta == {("up_next", "ok"): 1, ("unknown", "error"): 1, ("up_next", "error"): 1}

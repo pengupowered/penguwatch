@@ -5,7 +5,7 @@ from typing import Annotated, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Path, Response
 from pydantic import BaseModel
 
-from penguwatch.api.deps import _show_or_404, get_repo, unprocessable
+from penguwatch.api.deps import show_or_404, get_repo, unprocessable
 from penguwatch.db.ratings import InvalidScale, RatingOutOfScale, UnknownRatingSource
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import Show
@@ -189,12 +189,12 @@ async def delete_title_rating(source: SourceId, show_id: int, repo: DatabaseRepo
 @router.get("/shows/{show_id}/ratings", response_model=List[ShowRating], summary="Every rating source on a title")
 async def get_show_ratings(show_id: int, repo: DatabaseRepository = Depends(get_repo)):
     """All sources, built-in and custom, with this title's value for each (null when it has none)."""
-    return await _show_ratings(repo, await _show_or_404(repo, show_id))
+    return await _show_ratings(repo, await show_or_404(repo, show_id))
 
 
 @router.put("/shows/{show_id}/ratings/{source}", response_model=List[ShowRating], summary="Set one title's value")
 async def set_show_rating(show_id: int, source: SourceId, payload: RatingValue, repo: DatabaseRepository = Depends(get_repo)):
-    show = await _show_or_404(repo, show_id)
+    show = await show_or_404(repo, show_id)
     src = await _custom_source(repo, source)
     message = scale_error(src, payload.value)
     if message:

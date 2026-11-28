@@ -93,7 +93,7 @@ async def seed(container, monkeypatch, tmp_path):
         "Andor": await add("Andor", MediaType.SHOW, ShowStatus.WATCHING, ["person1"], Priority.MEDIUM,
                            "netflix", 8.4, [-60, -53, -46], 1),
         "Heat": await add("Heat", MediaType.MOVIE, ShowStatus.PLANTOWATCH, ["person2"], Priority.LOW,
-                          None, 8.3, [], 0, total_episodes=1),
+                          None, 8.3, [], 0, total_episodes=1, aired_episodes=1),
         "Old Show": await add("Old Show", MediaType.SHOW, ShowStatus.COMPLETED, ["person1"], Priority.LOW,
                               "netflix", 7.0, [-300, -293], 2),
     }

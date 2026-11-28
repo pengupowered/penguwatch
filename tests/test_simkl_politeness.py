@@ -7,24 +7,14 @@ import pytest
 import respx
 
 from penguwatch import clock
-from penguwatch.db.repository import DatabaseRepository
-from penguwatch.models import ServiceConfig
-from penguwatch.drivers.simkl.client import SimklClient, SIMKL_BASE_URL
-from tests.simkl_helpers import simkl_engine
+from penguwatch.drivers.simkl.client import SIMKL_BASE_URL
 
 from tests.test_two_way_sync import ACTIVITIES_1, SEVERANCE, mock_reads
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "polite.db"))
-    await repo.initialize([ServiceConfig(id="apple_tv", name="Apple TV+", monthly_cost=9.99, aliases=["Apple TV+"])])
-    client = SimklClient(client_id="cid", access_token="tok")
-    client.retry_base_delay = 0
-    sync = simkl_engine(client, repo)
-    yield repo, client, sync
-    await client.aclose()
-    await repo.close()
+async def env(make_sync_env):
+    return await make_sync_env("polite.db")
 
 
 def moved_activities(stamp="2026-10-05T10:00:00Z"):
@@ -204,22 +194,24 @@ async def test_episode_lists_keep_watching_first_when_capped(env, no_spacing):
 
 
 @pytest.mark.asyncio
-async def test_sequel_checks_are_paced_capped_and_resumed(env, timeline):
+async def test_one_details_call_fills_the_sequels_and_no_second_call_checks_them(env, no_spacing):
+    """A completed anime's sequels are in the details SIMKL answers with: one request, one schedule (there used to be a
+    second pass of the same request every 7 days)."""
     repo, client, sync = env
-    await add_shows(repo, 30, status=ShowStatus.COMPLETED, media_type=MediaType.ANIME)
+    (sid,) = await add_shows(repo, 1, status=ShowStatus.COMPLETED, media_type=MediaType.ANIME)
     requested = []
 
     async def get_details(media, simkl_id):
-        requested.append(simkl_id)
-        return {}
+        requested.append((media, simkl_id))
+        return {"title": "A", "relations": [{"relation_type": "sequel", "is_direct": True, "anime_type": "tv",
+                                              "ids": {"simkl": 777}, "title": "A2"}]}
 
     client.get_details = get_details
-
-    assert await sync.refresh_sequels() == 25
-    assert len(requested) == 25
-    assert [e[0] for e in timeline].count("sleep") == 24
-    assert await sync.refresh_sequels() == 5
-    assert len(set(requested)) == 30
+    assert not hasattr(sync, "refresh_sequels")
+    assert await sync.enrich_titles(limit=5) == 1
+    assert requested == [("anime", 9000)]
+    assert [x["ids"] for x in (await repo.get_show_by_id(sid)).sequels] == [{"simkl": 777}]
+    assert await sync.enrich_titles(limit=5) == 0  # fresh: nothing more to ask
 
 
 @pytest.mark.asyncio

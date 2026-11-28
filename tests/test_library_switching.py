@@ -142,10 +142,10 @@ async def born_local_titles(repo):
         async def episodes(self, *a, **k):
             return None
 
-    from penguwatch.api.titles import _create_title
+    from penguwatch.sync.add_title import create_title
     local = local_engine(repo, catalogs=[Catalogue()])
-    found = await _create_title(ShowCreateRequest(title="Found", year=2020), repo, local, set())
-    by_hand = await _create_title(ShowCreateRequest(title="By hand"), repo, local, set())
+    found = await create_title(ShowCreateRequest(title="Found", year=2020), repo, local, set())
+    by_hand = await create_title(ShowCreateRequest(title="By hand"), repo, local, set())
     return local, found, by_hand
 
 
@@ -183,8 +183,8 @@ async def test_adding_the_same_title_twice_while_local_finds_it_through_its_cata
     repo, client, ids = library
     repo.key_providers = tuple(identity_providers("local", ["simkl"]))  # as the storage component sets it
     local, first, _ = await born_local_titles(repo)
-    from penguwatch.api.titles import _create_title
-    again = await _create_title(ShowCreateRequest(title="Found", year=2020), repo, local, set())
+    from penguwatch.sync.add_title import create_title
+    again = await create_title(ShowCreateRequest(title="Found", year=2020), repo, local, set())
     assert again.id == first.id
     assert [s.title for s in await repo.get_shows()].count("Found") == 1
 

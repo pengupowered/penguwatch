@@ -45,14 +45,16 @@ optional parameter, a new field in an answer, a new value of an open-ended strin
 | Method | Path | What it does |
 |---|---|---|
 | `GET` | `/api/health` | Liveness: `{"status": "ok"}`. Open without the token, like the few others listed under Authentication. |
-| `GET` | `/api/shows` | List titles. Filters `status`, `priority`, `member` (a household member's id, repeatable), `shared`, `media_type`, `service_id`, `search`; `sort_by`; `min_rating`; `view=card` for the short shape. |
+| `GET` | `/api/shows` | List titles. Filters `status`, `priority`, `member` (a household member's id, repeatable), `shared`, `media_type`, `service_id`, `search` (a title's name, network or genre, or its initials as a whole: "snl"); `sort_by`; `min_rating`; `view=card` for the short shape. |
+| `GET` | `/api/shows` | List titles. Filters `status`, `priority`, `member` (a household member's id, repeatable), `shared`, `media_type`, `service_id`, `search`; `sort_by`; `min_rating`; `released` (true: only titles that are out; false: only those not out); `ready_to_binge` (true: only titles ready to binge); `view=card` for the short shape; `limit` and `offset` for a page (see Paging). |
+| `GET` | `/api/shows/counts` | How many titles each status has under the same filters (all but `status`, `sort_by`, `released`, paging): `{status: {total, hidden}}`, `hidden` being those not out yet. The Library's status chips read it. |
 | `POST` | `/api/shows` | Add a title: give its `ids` (from a catalogue search), or a `title` to look it up by name. |
 | `GET` | `/api/shows/{show_id}` | One title, in the full shape. |
 | `PATCH` | `/api/shows/{show_id}` | Change status, priority, who wants it (`household`), service, notes, your rating (`user_rating`, `clear_user_rating`) or progress (`watched_episodes`). |
 | `DELETE` | `/api/shows/{show_id}` | Remove a title (`remove_from_library=false` keeps it in the library driver's account). |
 | `POST` | `/api/shows/{show_id}/increment` | Mark the next episode watched. |
 | `POST` | `/api/shows/{show_id}/progress` | Set progress by count, by episodes or by seasons. |
-| `GET` | `/api/shows/{show_id}/episodes` | The episode checklist by season. |
+| `GET` | `/api/shows/{show_id}/episodes` | The episode checklist by season: `show`, `complete_list`, `list_too_large` (true while the last refresh of this title's list was refused as over the size limit, so the seasons are the stored list), `seasons`. |
 | `POST` | `/api/shows/{show_id}/episodes/toggle` | Mark one episode watched or unwatched. |
 | `GET` | `/api/shows/{show_id}/ratings` | Every rating source on a title, built-in and custom. |
 | `PUT` | `/api/shows/{show_id}/ratings/{source}` | Set one custom value on a title. |
@@ -80,7 +82,8 @@ optional parameter, a new field in an answer, a new value of an open-ended strin
   "id": 42, "ids": {"simkl": 1234567, "imdb": "tt0113277", "tmdb": 949},
   "media_type": "movie", "title": "Heat", "en_title": null, "year": 1995,
   "status": "completed", "priority": "medium", "household": ["person1", "person2"], "service_id": "netflix",
-  "simkl_rating": 8.0, "imdb_rating": 8.3, "imdb_votes": 640000, "user_rating": 9.0,
+  "simkl_rating": 8.0, "imdb_rating": 8.3, "imdb_rating_source": "imdb", "imdb_votes": 640000, "user_rating": 9.0,
+  "released_on": "1995-12-15", "is_released": true,
   "ratings": {"letterboxd": {"value": 4.5, "votes": 1200, "url": "https://example.org/heat", "updated_at": "2026-11-01T10:00:00+00:00"}},
   "total_episodes": 1, "watched_episodes": 1, "aired_episodes": 1,
   "episodes_left": 0, "is_caught_up": true, "is_ready_to_binge": false,
@@ -102,15 +105,46 @@ optional parameter, a new field in an answer, a new value of an open-ended strin
   MyAnimeList score for anime). `user_rating` is **your** rating, which PenguWatch keeps in step with your library
   service's account. `ratings` holds the
   values of your own [rating sources](#rating-sources), by source id.
+* `next_episode_air_date` is the day (in your time zone) of the next episode that has not aired, and
+  `next_episode_air_at` the moment it airs (UTC, `2026-11-26T15:26:00Z`; `null` while only the day is known). In
+  `GET /api/shows/{show_id}/episodes` and `GET /api/up-next` (`up_next`) each episode has `air_date` and `air_at` the same
+  way; an episode has `aired` when its moment has passed (without one: when its day has come). `GET /api/calendar/upcoming`
+  entries carry `next_episode_air_at` and are ordered by day, then by time, entries without a time last.
+* `released_on` is the day the title first came out (a movie's release date, a series' first air date), `null` until
+  the catalogue says. `is_released` is whether it is out as of today in your time zone: with a `released_on`, on or
+  after that day; without one, when the title has an episode that has aired, or aired episodes and a year that is this
+  year or earlier. `imdb_rating_source` is which source `imdb_rating` really holds: `imdb`, or `mal` / `simkl` for an
+  anime without an IMDb score (`null`: not recorded, read as IMDb). `GET /api/discover/*` items carry `released_on` and
+  `is_released` (`null` when the date is not known).
 * `view=card` returns only the fields the library cards use, and in `ratings` only the sources marked "show on
   cards".
 
 **Sorting:** `sort_by` is one of `priority` (default), `imdb`, `simkl`, `my_rating`, `title`, `next_air`, `recent`,
 `interest` (adds `interest_score` and `interest_reasons`), or `rating:<source id>` to sort by a rating source, highest
-first, titles without a value last (`rating:simkl`, `rating:imdb` and any custom source).
+first, titles without a value last (`rating:simkl`, `rating:imdb` and any custom source). Titles that are not out yet
+(`is_released: false`) come after all titles that are out in the rating sorts (`imdb`, `simkl`, `rating:<source id>`)
+and `interest`, each group in its own order, and after the titles that are out of the same priority in the default
+sort: their ratings come from a few early voters. `my_rating`, `title`, `next_air` and `recent` ignore it.
 
 **Filtering by rating:** `min_rating=<source id>:<lowest value>`, repeated to combine, keeps titles rated at least
 that: `/api/shows?min_rating=letterboxd:4&min_rating=imdb:7.5`. An unknown source is `422`.
+
+**Filtering by release:** `released=true` returns only titles that are out, `released=false` only titles that are not
+out yet, and no `released` returns both (the rule is the one behind `is_released`: [Configuration](configuration.md) and
+`penguwatch.release`). It combines with every other filter and sort:
+`/api/shows?status=plantowatch&released=true&sort_by=title`. Any other value is `422`. The Library's "Hide not out yet"
+switch sends `released=true`.
+
+**Paging:** without `limit` and `offset`, `GET /api/shows` returns the whole list, as before. With `limit` (1 to 1000) and
+`offset` (default 0) it returns that slice of the same list in the same order, and the reply carries the whole list's size
+in the `X-Total-Count` header. The Library loads its list 60 titles at a time this way, and the status chips read
+`GET /api/shows/counts`.
+
+**Memory on `GET /api/system`:** `memory` is `{used_bytes, limit_bytes, peak_bytes, source}`. In a container (`source`
+`cgroup`) `used_bytes` is the container's `memory.current` minus its inactive file cache (what `podman stats` shows),
+`limit_bytes` its cap (`null`: no cap) and `peak_bytes` its highest use (`null`: the kernel does not say). Elsewhere
+`source` is `process`, `used_bytes` the process's resident memory and `limit_bytes` and `peak_bytes` are `null`.
+`rss_bytes` is still the process's resident memory.
 
 ### Rating sources
 
@@ -156,6 +190,8 @@ value. The answer:
 the source's scale, or a malformed item, refuses the **whole batch** with `422` and writes nothing. More than 1000
 items is `422`; a body over the size limit is `413`.
 
+Query and body limits (each a `422`): `search` at most 200 characters and the catalogue `q` at most 1,000 (a pasted share link), `member` at most 50 values, `min_rating` at most 20 values of at most 100 characters, `days_ahead` 0 to 100000, and a title id in a body is a number or letters, digits, `_` and `-` only.
+
 ### Webhooks
 
 `/api/webhooks` reports on your webhooks and their delivery state; it never returns an address or secret. They are
@@ -172,7 +208,7 @@ access token like every `/api` route, and they are in `/openapi.json` under the 
 | Method | Path | What it does |
 |---|---|---|
 | `GET` | `/api/settings/schema` | Every setting with its section, group, label, help text, unit, type, range, choices, default, whether it applies live and which environment variable pins it; the webhook list; the secret slots; the drivers and roles; the themes. Static per build; carries an `ETag` and answers `304` to `If-None-Match`. |
-| `GET` | `/api/settings` | The state: `revision`, `values` (per key: `value` in effect, `stored`, `source` of `default`, `stored` or `env`, `pending_restart`, `live_failed`, and `env_ignored`: why a variable that would pin it is ignored, naming the variable, never its value), `lists.webhooks` (items without addresses, and each one's state), `secrets` (per slot: `set`, `source`, and the `host` of an address), `about` (version, listen address, paths, whether a token is set, what the one-time import skipped) and `token_set`. |
+| `GET` | `/api/settings` | The state: `revision`, `values` (per key: `value` in effect, `stored`, `source` of `default`, `stored` or `env`, `pending_restart`, `live_failed`, and `env_ignored`: why a variable that would pin it is ignored, naming the variable, never its value), `lists.webhooks` (items without addresses, and each one's state), `secrets` (per slot: `set`, `source`, and the `host` of an address), `about` (version, listen address, paths, whether a token is set, what the one-time import skipped), `token_set` and `short_token` (a token is set and has fewer than 20 characters). |
 | `GET` | `/api/settings/values` | Just `{"revision": N, "values": {key: effective value}}`, for scripts. |
 | `POST` | `/api/settings/validate` | Checks a draft (same body as a save) without saving: `ok`, `errors`, `warnings`, a `summary`. 60 a minute. |
 | `PUT` | `/api/settings` | Saves. 20 a minute. `?source=restore` (a version loaded with `GET /versions/{n}`) or `?source=yaml_import` (an Import draft) is recorded as the version's source; the default is `save`. |
@@ -221,7 +257,8 @@ rule and the body cap.
 
 Everything not in the table above is for the page that ships with the app: the drivers (`/api/drivers`: the driver of each role, what each offers, `remote`, the changes waiting for an inactive driver; and the library
 driver's status, connect steps, sync, disconnect and diagnostics under `/api/drivers/{driver}/...`), the catalogue
-search (`/api/catalog/search?q=&type=`: up to 40 titles, an exact title match first, then titles starting with the query, then the catalogue's own order, and for a pasted SIMKL, TMDB or IMDb link or `tt` id the one title it stands for), the outbox and review, discover, the optimizer and planner, insights, history (`/api/history?days=7|30|365&include_bulk=false`: totals for the last `days` local days and the `days` before, series, top shows, hours and cost per hour by service, genres, weekday and hour-of-day counts; any other `days` is a 422), tidy, the System tab, the themes (`GET /api/themes`: the themes the page can show with their stylesheet, skin and effect URLs, the server's default and whether effects are on, see [Themes](themes.md)), and the page's helpers. Those routes may
+search (`/api/catalog/search?q=&type=`: up to 40 titles, an exact title match first, then titles starting with the query, then the catalogue's own order, and for a pasted SIMKL, TMDB or IMDb link or `tt` id the one title it stands for), the outbox and review, discover, the optimizer and planner, insights, history (`/api/history?days=7|30|365&include_bulk=false`: totals for the last `days` local days and the `days` before, series, top shows, hours and cost per hour by service, genres, weekday and hour-of-day counts; any other `days` is a 422), tidy, the System tab, the themes (`GET /api/themes`: the themes the page can show with their stylesheet, skin and effect URLs, the server's default and whether effects are on, see [Themes](themes.md)), and the page's helpers. `GET /api/system` also carries `security.short_token` (true when an access token is set and has fewer than 20 characters), `calendar_feed` (the feed's path with its `?key=`; `null` for the read token, which never gets the key) and `too_large`, the replies a driver refused as over their size limit, newest first, at most 20 (`at`, `service`, `group`, `what`, `limit_bytes`, `setting`, `setting_label`, `title`, `show_id`); an entry goes when that call works again. Those routes may
+search (`/api/catalog/search?q=&type=`: up to 40 titles, an exact title match first, then titles whose initials are the query ("snl"; the ones in the library first, then the most voted), then titles starting with the query, then the catalogue's own order, and for a pasted SIMKL, TMDB or IMDb link or `tt` id the one title it stands for), the outbox and review, discover, the optimizer and planner, insights, history (`/api/history?days=7|30|365&include_bulk=false`: totals for the last `days` local days and the `days` before, series, top shows, hours and cost per hour by service, genres, weekday and hour-of-day counts; any other `days` is a 422), tidy, the System tab, the themes (`GET /api/themes`: the themes the page can show with their stylesheet, skin and effect URLs, the server's default and whether effects are on, see [Themes](themes.md)), and the page's helpers. Those routes may
 change shape or disappear in any release, including a patch release. If you need something from them, ask for it to
 become stable.
 

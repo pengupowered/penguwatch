@@ -6,7 +6,7 @@ from typing import Any, Dict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-from penguwatch.api.deps import AppContainer, _spawn, get_container, get_drivers, get_repo, get_sync
+from penguwatch.api.deps import AppContainer, spawn, get_container, get_drivers, get_repo, get_sync
 from penguwatch.api.schemas import ConnectRequest, DriverCredentialsRequest
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.drivers import DRIVERS
@@ -135,7 +135,7 @@ async def driver_connect(
         raise HTTPException(status_code=400, detail=step.message)
     if step.kind == "done":
         sync.kick.set()  # the worker waits a minute at a time while nothing is connected: wake it now
-        _spawn(c.background, sync.sync(trigger="login"))
+        spawn(c.background, sync.sync(trigger="login"))
     return dataclasses.asdict(step)
 
 
@@ -164,15 +164,20 @@ async def driver_sync(
     full: bool = Query(False),
     drivers: ActiveDrivers = Depends(get_drivers),
     sync: SyncEngine = Depends(get_sync),
+    c: AppContainer = Depends(get_container),
 ) -> Dict[str, Any]:
-    """Pushes pending changes and pulls what changed. full=true re-reads the whole library."""
+    """Pushes pending changes and pulls what changed. full=true re-reads the whole library. The refresh of details
+    and episode lists that follows runs in the background (it has a lock of its own): this answers after the pull."""
     library = _library(driver, drivers, sync)
     ensure = getattr(drivers.get(driver), "ensure_credentials", None)
     if ensure:
         await ensure()
     if not library.is_connected():
         raise HTTPException(status_code=401, detail=f"{library.label} is not connected.")
-    result = await sync.sync(force_full=full, trigger="manual")
+    result = await sync.sync(force_full=full, trigger="manual", upkeep="defer")
     if result.get("status") == "error":
         raise HTTPException(status_code=502, detail=result.get("error"))
+    if result.get("status") == "success":
+        result["upkeep"] = "background"
+        spawn(c.background, sync.run_upkeep())
     return result

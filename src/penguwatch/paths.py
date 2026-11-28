@@ -86,6 +86,22 @@ def ensure_data_dir(env: Optional[Mapping[str, str]] = None) -> Path:
     return path
 
 
+def tighten_data_dir(path: Path) -> bool:
+    """Makes an existing data folder 0700 when this process owns it and others can still enter it (a folder made by an
+    older version, or by the container image, which creates it 0755): the database, secrets.json and the sign-in
+    sessions live there. A folder someone else owns is left alone, and so is a system without modes. True when changed."""
+    if os.name != "posix":
+        return False
+    try:
+        st = path.stat()
+        if st.st_uid != os.geteuid() or not path.is_dir() or not st.st_mode & 0o077:
+            return False
+        path.chmod(0o700)
+        return True
+    except OSError:
+        return False
+
+
 def config_path(env: Optional[Mapping[str, str]] = None, platform: Optional[str] = None) -> Path:
     configured = _env(env).get("PENGUWATCH_CONFIG")
     return Path(configured).expanduser() if configured else default_config_dir(env, platform) / CONFIG_FILE

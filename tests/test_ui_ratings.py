@@ -33,7 +33,7 @@ UTIL = read(STATIC / "js" / "util.js")
 
 def test_the_ratings_tab_is_a_complete_folder_on_the_more_sheet():
     part = next(p for p in ui.discover().panels if p.id == "ratings")
-    assert (part.route, part.key, part.icon, part.bar) == ("ratings", "r", "star", False)
+    assert (part.route, part.key, part.icon) == ("ratings", "r", "star")
     assert {"panel.json", "panel.html", "panel.js", "panel.css", "source.html", "csv.js"} <= {p.name for p in RATINGS.iterdir()}
 
 

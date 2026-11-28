@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from penguwatch import clock, pick
 from penguwatch.api.deps import AppContainer
 from penguwatch.db.episodes import format_episode_code
+from penguwatch.db.showquery import ShowQuery
 from penguwatch.history import PERIODS
 from penguwatch.models import RandomPickFilter, Show, ShowStatus
 from penguwatch.optimizer.planner import build_rotation
@@ -99,6 +100,10 @@ def brief(c: AppContainer, show: Show) -> Dict[str, Any]:
         "status": show.status.value, "for": _who(c, show.household), "service_id": show.service_id,
         "watched": show.watched_episodes, "aired": show.aired_episodes, "total": show.total_episodes,
         "episodes_left": show.episodes_left, "imdb": show.imdb_rating, "my_rating": show.user_rating,
+        # not out yet: its ratings come from a few early voters; `released_on` (YYYY-MM-DD) when a catalogue says
+        "is_released": show.is_released, "released_on": show.released_on,
+        # the source's name (e.g. "mal") when `imdb` is another source's score standing in for IMDb's (an anime without one)
+        "imdb_source": show.imdb_rating_source if show.imdb_rating_source not in (None, "imdb") else None,
     }
     if show.en_title:
         out["en_title"] = show.en_title
@@ -111,10 +116,13 @@ EPISODES_NOTE = (
     "episodes and either may be missing.")
 
 
-def _episode(code: Optional[str], title: Optional[str], air_date: Optional[str]) -> Optional[Dict[str, Any]]:
+def _episode(code: Optional[str], title: Optional[str], air_date: Optional[str],
+             air_at: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """`air_at`: the moment it airs as ISO 8601 in the household zone, when known (`air_date` is its day)."""
     if not code:
         return None
-    return {k: v for k, v in {"code": code, "title": title, "air_date": local_time(air_date)}.items() if v is not None}
+    return {k: v for k, v in {"code": code, "title": title, "air_date": local_time(air_date),
+                              "air_at": local_time(air_at)}.items() if v is not None}
 
 
 async def next_episodes(c: AppContainer, show: Show) -> Dict[str, Any]:
@@ -126,11 +134,11 @@ async def next_episodes(c: AppContainer, show: Show) -> Dict[str, Any]:
         found = next((e for e in await c.repository.get_episodes(show.id)
                       if e.season == season and e.number == number), None)
         out["next_to_watch"] = _episode(show.next_to_watch, found.title if found else None,
-                                        found.air_date if found else None)
+                                        found.air_date if found else None, found.air_at if found else None)
     elif show.next_to_watch:
         out["next_to_watch"] = _episode(show.next_to_watch, None, None)
     new = _episode(format_episode_code(show.next_episode_season, show.next_episode_number), show.next_episode_title,
-                   show.next_episode_air_date)
+                   show.next_episode_air_date, show.next_episode_air_at)
     if new:
         out["next_new_episode"] = new
     return {k: v for k, v in out.items() if v}
@@ -141,11 +149,13 @@ async def next_episodes(c: AppContainer, show: Show) -> Dict[str, Any]:
 class UpNextArgs(Args):
     limit: int = _limit(10, UP_NEXT_MAX)
     only_active_services: bool = Field(False, description="Only titles on a service that is subscribed now.")
+    released_only: bool = Field(False, description="Only titles that are out (leave out the ones not released yet).")
 
 
 async def _up_next(c: AppContainer, a: UpNextArgs):
     # every show in progress, so `total` is the real count (the API's own list stops at 60)
-    entries = await c.repository.get_up_next(only_active_services=a.only_active_services, limit=100_000)
+    entries = await c.repository.get_up_next(only_active_services=a.only_active_services, limit=100_000,
+                                             released=True if a.released_only else None)
     shows = []
     for e in entries[:a.limit]:
         nxt = e.get("up_next") or {}
@@ -153,10 +163,12 @@ async def _up_next(c: AppContainer, a: UpNextArgs):
                "service": e.get("service_name"), "service_active": e.get("service_active"),
                "for": _who(c, e.get("household")),
                "watched": e["watched_episodes"], "aired": e["aired_episodes"], "episodes_left": e["episodes_left"],
-               "next_to_watch": _episode(nxt.get("code"), nxt.get("title"), nxt.get("air_date")),
+               "next_to_watch": _episode(nxt.get("code"), nxt.get("title"), nxt.get("air_date"), nxt.get("air_at")),
                "next_new_episode": _episode(format_episode_code(e.get("next_episode_season"), e.get("next_episode_number")),
-                                            e.get("next_episode_title"), e.get("next_episode_air_date")),
-               "ready_to_binge": e["is_ready_to_binge"]}
+                                            e.get("next_episode_title"), e.get("next_episode_air_date"),
+                                            e.get("next_episode_air_at")),
+               "ready_to_binge": e["is_ready_to_binge"], "is_released": e["is_released"],
+               "released_on": e.get("released_on")}
         if e.get("en_title"):
             row["en_title"] = e["en_title"]
         shows.append({k: v for k, v in row.items() if v is not None})
@@ -200,11 +212,13 @@ async def _tonights_pick(c: AppContainer, a: PickArgs):
 class SearchArgs(Args):
     query: str = Field(min_length=1, max_length=100, description="Part of a title (any language the library knows it in).")
     status: Optional[ShowStatus] = Field(None, description="Only titles with this status.")
+    released_only: bool = Field(False, description="Only titles that are out (leave out the ones not released yet).")
     limit: int = _limit()
 
 
 async def _search_library(c: AppContainer, a: SearchArgs):
-    found = await c.repository.get_shows(search_query=a.query, status=a.status)
+    found = await c.repository.get_shows(ShowQuery(search_query=a.query, status=a.status,
+                                                   released=True if a.released_only else None))
     return {"matches": len(found), "shown": min(len(found), a.limit), "titles": [brief(c, s) for s in found[:a.limit]]}
 
 
@@ -269,7 +283,8 @@ async def _schedule(c: AppContainer, a: ScheduleArgs):
     for it in items[:a.limit]:
         row = {"id": it["id"], "title": it["title"], "season": it.get("next_episode_season"),
                "episode": it.get("next_episode_number"), "episode_title": it.get("next_episode_title"),
-               "air": local_time(it.get("next_episode_air_date")), "service": it.get("service_name") or it.get("network"),
+               "air": local_time(it.get("next_episode_air_date")), "air_at": local_time(it.get("next_episode_air_at")),
+               "service": it.get("service_name") or it.get("network"),
                "service_active": bool(it.get("is_service_active")),
                "for": _who(c, it.get("household"))}
         if it.get("en_title"):
@@ -376,12 +391,13 @@ TOOLS: List[Tool] = [
          "What to watch next: the shows in progress, titles with episodes ready first. " + EPISODES_NOTE +
          " Use for 'what's up next?' or 'what can I continue watching?'.", UpNextArgs, _up_next),
     Tool("tonights_pick",
-         "Suggest one title to watch tonight: a weighted random draw among open titles that have something to watch "
+         "Suggest one title to watch tonight: a weighted random draw among open titles that are out and have something to watch "
          "(priority, who wants it, rating and progress count). Optional filters narrow it. Use for 'what should we watch "
          "tonight?'. Nothing is recorded. " + EPISODES_NOTE, PickArgs, _tonights_pick),
     Tool("search_library",
          "Find titles in the user's own library by part of the name (not the online catalogue). Returns id, status, "
-         "progress and service for each. Use to look something up or to get an id for the `title` tool.",
+         "progress and service for each, and `is_released` (false: not out yet; `released_on` has the date when known). "
+         "Use to look something up or to get an id for the `title` tool.",
          SearchArgs, _search_library),
     Tool("title",
          "Everything the library knows about one title: progress, next episode, ratings, genres, overview and the "

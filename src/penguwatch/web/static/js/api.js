@@ -40,6 +40,8 @@ export function detailText(detail) {
 
 export async function api(path, options = {}) {
   const opts = { ...options };
+  const onHeaders = opts.onHeaders;    // optional: called with the reply's headers (not a fetch option)
+  delete opts.onHeaders;
   if (opts.body && typeof opts.body !== "string") {
     opts.body = JSON.stringify(opts.body);
     opts.headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
@@ -57,6 +59,7 @@ export async function api(path, options = {}) {
       const err = await res.json().catch(() => ({}));
       throw new Error(detailText(err.detail) || `Request failed (${res.status})`);
     }
+    onHeaders?.(res.headers);
     const type = res.headers.get("content-type") || "";
     return await (type.includes("application/json") ? res.json() : res.text());
   } finally {
@@ -148,7 +151,7 @@ function updatePill() {
 // it refreshes (the pill says that something is loading).
 export function showLoading(container, text = "Loading…") {
   if (container && !container.children.length) {
-    container.innerHTML = `<div class="empty loading-state"><span class="spinner" aria-hidden="true"></span><span>${text}</span></div>`;
+    container.innerHTML = `<div class="empty loading-state"><span class="spinner" aria-hidden="true"></span><span>${esc(text)}</span></div>`;
   }
 }
 

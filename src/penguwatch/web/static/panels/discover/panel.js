@@ -7,7 +7,7 @@ import { discoveryOn, hasAccount, libraryLabel } from "../../js/drivers.js";
 import { state } from "../../js/state.js";
 import { onTabActivated } from "../../js/tabs.js";
 import {
-  HOUSEHOLD, PLACEHOLDER_POSTER, STATUS_LABELS, esc, householdFirst, householdShared, icon, keepOneTicked, mediaIcon, showToast, tickedWho,
+  HOUSEHOLD, PLACEHOLDER_POSTER, STATUS_LABELS, esc, householdFirst, householdShared, icon, keepOneTicked, mediaIcon, notOutBadge, showToast, standInLabel, tickedWho,
   whoToggles,
 } from "../../js/util.js";
 
@@ -92,15 +92,16 @@ function renderDiscover(items) {
   discover.byIndex = visible;
   container.innerHTML = visible
     .map((it, idx) => {
+      const standIn = standInLabel(it.imdb_rating_source);
       const rating = it.imdb_rating
-        ? `<span class="rating" title="IMDb rating"><b>IMDb</b> ${Number(it.imdb_rating).toFixed(1)}</span>`
+        ? `<span class="rating${it.is_released === false ? " rating-unreleased" : ""}" title="${standIn ? `${esc(standIn)} rating, shown here because this title has no IMDb rating` : "IMDb rating"}"><b>${esc(standIn || "IMDb")}</b> ${Number(it.imdb_rating).toFixed(1)}</span>`
         : "";
       const svc = it.service_name ? `<span class="service-tag ${it.service_active ? "svc-on" : ""}">${esc(it.service_name)}</span>` : "";
       const because = it.because && it.because.length ? `<div class="discover-because">Because you liked ${esc(it.because.slice(0, 2).join(" & "))}</div>` : "";
       const actions = it.in_library
-        ? `<button class="btn sm" data-call="openShow" data-args='[${it.library_id}]'>${icon("library")}In library · ${esc(STATUS_LABELS[it.library_status] || it.library_status)}</button>`
+        ? `<button class="btn sm" data-call="openShow" data-args='[${Number(it.library_id)}]'>${icon("library")}In library · ${esc(STATUS_LABELS[it.library_status] || it.library_status)}</button>`
         : householdShared
-          ? `<button class="btn sm outline" data-call="addDiscovered" data-args='[${idx}, ["${esc(householdFirst)}"]]'>${icon("plus")}Add for me</button>
+          ? `<button class="btn sm outline" data-call="addDiscovered" data-args='[${Number(idx)}, ["${esc(householdFirst)}"]]'>${icon("plus")}Add for me</button>
              <details class="add-for">
                <summary class="btn sm outline">${icon("users")}Add for…</summary>
                <div class="add-for-menu">
@@ -108,13 +109,13 @@ function renderDiscover(items) {
                  <button class="btn sm primary" data-action="discover-add-for" data-idx="${idx}">${icon("plus")}Add</button>
                </div>
              </details>`
-          : `<button class="btn sm outline" data-call="addDiscovered" data-args='[${idx}, []]'>${icon("plus")}Add</button>`;
+          : `<button class="btn sm outline" data-call="addDiscovered" data-args='[${Number(idx)}, []]'>${icon("plus")}Add</button>`;
       return `
         <div class="discover-card">
           <img class="poster discover-poster" src="${esc(it.poster || PLACEHOLDER_POSTER)}" alt="" loading="lazy" data-fallback="poster">
           <div class="discover-info">
             <div class="discover-title">${mediaIcon(it.media_type)} ${esc(it.title)} <span class="show-year">${it.year ? `(${it.year})` : ""}</span></div>
-            <div class="discover-badges">${rating} ${svc}</div>
+            <div class="discover-badges">${notOutBadge(it)} ${rating} ${svc}</div>
             ${because}
             <div class="discover-overview">${esc((it.overview || "").slice(0, 220))}${(it.overview || "").length > 220 ? "…" : ""}</div>
             <div class="discover-actions">${actions}</div>

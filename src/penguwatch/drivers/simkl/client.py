@@ -1,12 +1,17 @@
 """Async HTTP client for the SIMKL API (https://api.simkl.org)."""
 
 import asyncio
+import re
 import time
 import logging
-from typing import Dict, Any, Optional, List
+from dataclasses import dataclass
+from typing import Callable, Dict, Any, Optional, List
 import httpx
 
 from penguwatch import telemetry
+from penguwatch.drivers import guard
+from penguwatch.drivers.base import image_url
+from penguwatch.drivers.guard import MB, TooLargeReply, fmt_limit
 
 logger = logging.getLogger("penguwatch.drivers.simkl.client")
 
@@ -33,6 +38,42 @@ class SimklError(Exception):
         self.message = message
 
 
+# Reply-size limit groups: group -> (SimklOptions field, the Settings label, default in MB, what the group holds)
+REPLY_GROUPS = {
+    "library": ("max_library_reply_mb", "Largest library list reply", 128),
+    "ratings": ("max_ratings_reply_mb", "Largest ratings list reply", 128),
+    "episodes": ("max_episode_list_reply_mb", "Largest episode list reply", 64),
+    "discovery": ("max_discovery_reply_mb", "Largest discovery reply", 32),
+    "other": ("max_other_reply_mb", "Largest other reply", 16),
+}
+SETTINGS_PATH = "Settings \u2192 Advanced \u2192 SIMKL"
+
+
+def default_reply_limit(group: str) -> int:
+    """The limit of a group in bytes when nothing configures it (the client built on its own, as in tests)."""
+    return REPLY_GROUPS[group][2] * MB
+
+
+class SimklReplyTooLarge(SimklError, TooLargeReply):
+    """SIMKL's reply to this call is over the group's size limit (Settings \u2192 Advanced \u2192 SIMKL). Not retried: the
+    same call would be as large again."""
+
+    service = "SIMKL"
+
+    def __init__(self, group: str, limit_bytes: int, what: str, declared: bool = False):
+        field, label, _ = REPLY_GROUPS[group]
+        self.group, self.limit_bytes, self.what = group, limit_bytes, what
+        self.setting, self.setting_label = f"simkl.{field}", label
+        why = "SIMKL says the reply is over" if declared else "the reply is over"
+        message = f"{what}: {why} the {fmt_limit(limit_bytes)} limit"
+        super().__init__(200, message)
+        Exception.__init__(self, f"SIMKL: {message}")  # no "HTTP 200: " in front of it
+
+
+class SimklRedirectRefused(SimklError):
+    """SIMKL answered with a redirect to another host (or too many redirects); nothing was sent there."""
+
+
 class SimklAuthError(SimklError):
     """401: token missing, expired, or the user revoked the app."""
 
@@ -41,16 +82,34 @@ class SimklScopeError(SimklError):
     """403 insufficient_scope: the login is read-only (needs media:write)."""
 
 
+# Where SIMKL serves images from (counted in the live library: every poster is on simkl.in)
+SIMKL_IMAGE_HOSTS = ("simkl.in",)
+
+
 def poster_url(p: Optional[str]) -> Optional[str]:
     if not p:
         return None
-    return p if str(p).startswith("http") else f"https://simkl.in/posters/{p}_m.jpg"
+    return image_url(p, SIMKL_IMAGE_HOSTS) if str(p).startswith("http") else f"https://simkl.in/posters/{p}_m.jpg"
 
 
 def fanart_url(f: Optional[str]) -> Optional[str]:
     if not f:
         return None
-    return f if str(f).startswith("http") else f"https://simkl.in/fanart/{f}_medium.jpg"
+    return image_url(f, SIMKL_IMAGE_HOSTS) if str(f).startswith("http") else f"https://simkl.in/fanart/{f}_medium.jpg"
+
+
+def _path_id(simkl_id: Any) -> int:
+    """A SIMKL id for a URL path: a whole number, never text ("1/../../users/settings" would reach another endpoint)."""
+    if isinstance(simkl_id, bool):
+        raise SimklError(400, "not a SIMKL id")
+    try:
+        return int(simkl_id)
+    except (TypeError, ValueError):
+        raise SimklError(400, "not a SIMKL id") from None
+
+
+# A device login's code (simkl.com/pin shows it, e.g. "ABC12"): it goes into the path of GET /oauth/pin/{code}
+_USER_CODE = re.compile(r"[A-Za-z0-9-]{1,16}", re.ASCII)
 
 
 def extract_simkl_id(obj: Dict[str, Any]) -> Optional[int]:
@@ -62,6 +121,62 @@ def extract_simkl_id(obj: Dict[str, Any]) -> Optional[int]:
         return int(sid) if sid else None
     except (TypeError, ValueError):
         return None
+
+
+def max_age(cache_control: Optional[str]) -> float:
+    """Seconds a reply may be reused without asking again, from its Cache-Control (0: not given, or no-store/no-cache);
+    never more than a day."""
+    text = (cache_control or "").lower()
+    if "no-store" in text or "no-cache" in text:
+        return 0.0
+    m = re.search(r"max-age\s*=\s*(\d+)", text)
+    return float(min(int(m.group(1)), 86400)) if m else 0.0
+
+
+def _trending_items(data: Any, media: str) -> List[Dict[str, Any]]:
+    """The list in a trending file (a bare list, or under one of a few keys); empty for anything else."""
+    if isinstance(data, list):
+        return data
+    if isinstance(data, dict):
+        for key in ("items", "results", media, "tv", "anime", "movies"):
+            if isinstance(data.get(key), list):
+                return data[key]
+    return []
+
+
+@dataclass
+class _FileCopy:
+    """A public file as last read: what was made of it, its validators, and until when it needs no new request."""
+    value: Any
+    etag: Optional[str]
+    last_modified: Optional[str]
+    fresh_until: float  # time.monotonic()
+
+
+@dataclass(frozen=True)
+class Call:
+    """One call to SIMKL as SimklClient._request makes it."""
+
+    method: str
+    path: str  # under `base`, or a full URL (the public data files)
+    params: Optional[Dict[str, Any]] = None  # the query (None values left out), after the client's own
+    json_body: Any = None
+    auth: bool = True  # send the access token (and renew it when it has expired)
+    retries: int = 2  # tries after the first, for a network error or a busy answer (429, 5xx, SIMKL's write lock)
+    base: str = SIMKL_BASE_URL
+    group: str = "other"  # the reply-size limit (REPLY_GROUPS)
+    what: Optional[str] = None  # which call this is, in words, for the error and the System tab (default: label)
+    headers: Optional[Dict[str, str]] = None  # added to the client's (If-None-Match, If-Modified-Since)
+    raw: bool = False  # return the response itself (for its headers); a 304 is then an answer
+
+    @property
+    def url(self) -> str:
+        return self.path if self.path.startswith("http") else f"{self.base}{self.path}"
+
+    @property
+    def label(self) -> str:
+        """`what`, else the method and the path (never the query)."""
+        return self.what or f"{self.method} {self.path.split('?', 1)[0]}"
 
 
 class SimklClient:
@@ -105,6 +220,9 @@ class SimklClient:
         self._refresh_backoff_until = 0.0  # time.monotonic() before which no refresh is attempted after a transient error
         self._http: Optional[httpx.AsyncClient] = None
         self.on_request = None  # callback(service, path, http_status, seconds); status 0 = network error
+        self._files: Dict[str, _FileCopy] = {}  # public data files already read (get_data_file)
+        # group -> the limit in bytes, read at every call (the driver points it at its live options)
+        self.reply_limit: Callable[[str], int] = default_reply_limit
 
     def set_tokens(self, access_token: Optional[str], refresh_token: Optional[str] = None,
                    expires_at: Optional[float] = None) -> None:
@@ -142,7 +260,7 @@ class SimklClient:
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
                 timeout=self.timeout,
-                follow_redirects=True,
+                follow_redirects=False,  # guard.fetch follows a redirect only to the same host
                 limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
             )
         return self._http
@@ -161,53 +279,53 @@ class SimklClient:
             except Exception:  # telemetry must never break a call
                 pass
 
-    async def _request(
-        self,
-        method: str,
-        path: str,
-        *,
-        params: Optional[Dict[str, Any]] = None,
-        json_body: Any = None,
-        auth: bool = True,
-        retries: int = 2,
-        base: str = SIMKL_BASE_URL,
-    ) -> Any:
-        url = path if path.startswith("http") else f"{base}{path}"
+    async def _request(self, method: str, path: str, **options: Any) -> Any:
+        """One SIMKL call with its retries; `options` are the other fields of Call (params, json_body, auth, retries,
+        base, group, what, headers, raw)."""
+        return await self._call(Call(method, path, **options))
+
+    async def _call(self, call: Call) -> Any:
+        """Sends `call`: renews an expired token first, retries a network error or a busy answer (call.retries
+        times), and once a 401 after refreshing the token. Returns the decoded JSON (call.raw: the response itself,
+        and a 304 is an answer, not an error)."""
         q = self._std_params()
-        if params:
-            q.update({k: v for k, v in params.items() if v is not None})
+        if call.params:
+            q.update({k: v for k, v in call.params.items() if v is not None})
         attempt = 0
         refreshed = False
         while True:
             attempt += 1
-            sent = await self._renew_if_expired(auth)
+            sent = await self._renew_if_expired(call.auth)
             try:
-                resp = await self._send(method, url, path, q, json_body, auth, attempt)
+                resp = await self._send(call, q, attempt)
             except httpx.TransportError as e:
-                if attempt <= retries:
+                if attempt <= call.retries:
                     await asyncio.sleep(0.5 * self.retry_base_delay * attempt)
                     continue
                 raise SimklError(0, f"network error: {e}") from e
 
+            if call.raw and resp.status_code == 304:
+                return resp
             if resp.status_code in (200, 201, 204):
-                return self._decode(resp)
+                telemetry.reply_fine(f"SIMKL:{call.label}")
+                return resp if call.raw else self._decode(resp)
 
             body_text = resp.text[:300]
             if resp.status_code == 401:
-                if auth and self.refresh_token and not refreshed:
+                if call.auth and self.refresh_token and not refreshed:
                     refreshed = True
                     if await self.refresh_access_token(stale_token=sent):
                         continue
                 raise SimklAuthError(401, body_text)
             if resp.status_code == 403 and "insufficient_scope" in body_text:
                 raise SimklScopeError(403, body_text)
-            delay = self._retry_delay(resp, body_text, attempt) if attempt <= retries else None
+            delay = self._retry_delay(resp, body_text, attempt) if attempt <= call.retries else None
             if delay is not None:
                 await asyncio.sleep(delay)
                 continue
             raise SimklError(resp.status_code, body_text)
 
-    # The three steps of _request: the token, the transport and the retry policy.
+    # The three steps of _call: the token, the transport and the retry policy.
 
     async def _renew_if_expired(self, auth: bool) -> Optional[str]:
         """The access token to send. A token known to be (about to be) expired is renewed first instead of burning a
@@ -219,21 +337,39 @@ class SimklClient:
             sent = self.access_token
         return sent
 
-    async def _send(self, method: str, url: str, path: str, params: Dict[str, Any], json_body: Any, auth: bool,
-                    attempt: int) -> httpx.Response:
-        """One HTTP exchange, traced and reported to on_request (status 0 for a network error, which is raised)."""
-        t0 = time.perf_counter()
+    async def _send(self, call: Call, params: Dict[str, Any], attempt: int) -> httpx.Response:
+        """One HTTP exchange of `call` with the query `params` (with its same-host redirects), traced and reported to
+        on_request (status 0 for a network error, which is raised). The body is read within the group's limit: over
+        it, SimklReplyTooLarge."""
+        return await self._fetch(
+            call.method, call.url, path=call.path, group=call.group, what=call.label,
+            span=lambda m, p, hop: telemetry.upstream_call("SIMKL", "api.simkl.com", m, p, attempt),
+            observe=self._observe, params=params, json=call.json_body,
+            headers={**self._headers(require_auth=call.auth), **(call.headers or {})})
+
+    async def _plain(self, method: str, url: str, *, what: str, **kwargs: Any) -> httpx.Response:
+        """A call outside the retry loop (the login steps, the diagnostics): same-host redirects only, the 'other'
+        reply limit, no telemetry. Raises what `_send` raises."""
+        return await self._fetch(method, url, path=url, group="other", what=what, **kwargs)
+
+    async def _fetch(self, method: str, url: str, *, path: str, group: str, what: str, span=None, observe=None,
+                     **kwargs: Any) -> httpx.Response:
+        limit = self.reply_limit(group)
         try:
-            with telemetry.upstream_call("SIMKL", "api.simkl.com", method, path, attempt) as done:
-                resp = await self._client().request(
-                    method, url, params=params, json=json_body, headers=self._headers(require_auth=auth)
-                )
-                done(resp.status_code)
-            self._observe(path, resp.status_code, time.perf_counter() - t0)
-        except httpx.TransportError:
-            self._observe(path, 0, time.perf_counter() - t0)
-            raise
-        return resp
+            return await guard.fetch(self._client(), method, url, limit=limit, path=path, span=span, observe=observe,
+                                     **kwargs)
+        except guard.TooLarge as e:
+            error = SimklReplyTooLarge(group, limit, what, declared=e.declared)
+            telemetry.reply_too_large(error)
+            raise error from None
+        except guard.RedirectRefused as e:
+            raise SimklRedirectRefused(e.status, f"SIMKL redirected the request to another host ({e.host}); "
+                                                 f"it was not followed") from None
+        except guard.UnreadableReply as e:
+            raise SimklError(e.status, f"SIMKL's reply could not be read: {e.why}") from None
+        except guard.TooManyRedirects as e:
+            raise SimklRedirectRefused(e.status, f"SIMKL redirected the request more than {guard.MAX_REDIRECTS} "
+                                                 f"times in a row; it was not followed") from None
 
     @staticmethod
     def _decode(resp: httpx.Response) -> Any:
@@ -260,9 +396,9 @@ class SimklClient:
     async def probe(self, path: str, auth: bool = True, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Raw status/body of one GET (for the diagnostics endpoint). Never returns the token."""
         try:
-            resp = await self._client().get(
-                f"{SIMKL_BASE_URL}{path}", params={**self._std_params(), **(params or {})}, headers=self._headers(require_auth=auth)
-            )
+            resp = await self._plain(
+                "GET", f"{SIMKL_BASE_URL}{path}", what=f"GET {path}", params={**self._std_params(), **(params or {})},
+                headers=self._headers(require_auth=auth))
             return {"path": path, "auth": auth, "status": resp.status_code, "body": resp.text[:300]}
         except Exception as e:
             return {"path": path, "auth": auth, "status": None, "body": str(e)[:300]}
@@ -273,14 +409,11 @@ class SimklClient:
         """Starts the device authorization flow. Tries OAuth 2.0 device flow, then the classic PIN endpoint."""
         if not self.client_id:
             raise ValueError("SIMKL Client ID is required for PIN flow.")
-        client = self._client()
         form_headers = {k: v for k, v in self._headers(require_auth=False).items() if k != "Content-Type"}
         try:
-            resp = await client.post(
-                f"{SIMKL_BASE_URL}/oauth2/device",
-                data={"client_id": self.client_id, "scope": OAUTH_SCOPE},
-                headers=form_headers,
-            )
+            resp = await self._plain(
+                "POST", f"{SIMKL_BASE_URL}/oauth2/device", what="POST /oauth2/device",
+                data={"client_id": self.client_id, "scope": OAUTH_SCOPE}, headers=form_headers)
             if resp.status_code == 200:
                 data = resp.json()
                 data["auth_type"] = "oauth2_device"
@@ -345,11 +478,10 @@ class SimklClient:
     async def _exchange(self, gen: int, refresh_token: str) -> str:
         """The refresh POST, the state update and the save, as one unit. Never raises."""
         try:
-            resp = await self._client().post(
-                f"{SIMKL_BASE_URL}/oauth2/token",
+            resp = await self._plain(
+                "POST", f"{SIMKL_BASE_URL}/oauth2/token", what="POST /oauth2/token",
                 data={"client_id": self.client_id, "grant_type": "refresh_token", "refresh_token": refresh_token},
-                headers={k: v for k, v in self._headers(require_auth=False).items() if k != "Content-Type"},
-            )
+                headers={k: v for k, v in self._headers(require_auth=False).items() if k != "Content-Type"})
             try:
                 data = resp.json() if resp.content else {}
             except ValueError:
@@ -460,8 +592,11 @@ class SimklClient:
         user_code: Optional[str] = None,
         device_code: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Polls for the access token while the user approves on simkl.com/pin."""
-        client = self._client()
+        """Polls for the access token while the user approves on simkl.com/pin. `user_code` comes back from the page
+        (the connect step's state) and goes into a path: anything but a code's letters, digits and dashes is refused
+        without a request."""
+        if user_code is not None and not (isinstance(user_code, str) and _USER_CODE.fullmatch(user_code)):
+            return {"result": "KO", "message": "That sign-in code is not valid. Start connecting again."}
         if device_code:
             payload = {
                 "client_id": self.client_id,
@@ -469,7 +604,8 @@ class SimklClient:
                 "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
             }
             form_headers = {k: v for k, v in self._headers(require_auth=False).items() if k != "Content-Type"}
-            resp = await client.post(f"{SIMKL_BASE_URL}/oauth2/token", data=payload, headers=form_headers)
+            resp = await self._plain("POST", f"{SIMKL_BASE_URL}/oauth2/token", what="POST /oauth2/token",
+                                     data=payload, headers=form_headers)
             try:
                 data = resp.json()
             except ValueError:
@@ -529,24 +665,34 @@ class SimklClient:
             params["episode_watched_at"] = "yes"
         if next_watch_info and media != "movies" and extended not in ("simkl_ids_only", "ids_only"):
             params["next_watch_info"] = "yes"
-        data = await self._request("GET", path, params=params)
+        ids_only = extended in ("simkl_ids_only", "ids_only")
+        what = (f"list of the {media} ids" if ids_only else f"library list of {media}") + (
+            f", status {status}" if status else "") + (" (changes only)" if date_from else "")
+        data = await self._request("GET", path, params=params, group="library", what=what)
         return data if isinstance(data, dict) else {}
 
     async def get_ratings(self, media: str, date_from: Optional[str] = None) -> Dict[str, Any]:
-        data = await self._request("GET", f"/sync/ratings/{media}", params={"date_from": date_from})
+        data = await self._request("GET", f"/sync/ratings/{media}", params={"date_from": date_from},
+                                   group="ratings", what=f"ratings list of {media}" + (" (changes only)" if date_from else ""))
         return data if isinstance(data, dict) else {}
 
     # --- catalogue ---------------------------------------------------------
 
     async def get_details(self, media: str, simkl_id: int) -> Dict[str, Any]:
         """media: 'tv' | 'anime' | 'movies'"""
-        data = await self._request("GET", f"/{media}/{simkl_id}", params={"extended": "full"}, retries=1)
+        simkl_id = _path_id(simkl_id)
+        data = await self._request("GET", f"/{media}/{simkl_id}", params={"extended": "full"}, retries=1,
+                                   what=f"details of {media} title {simkl_id}")
         return data if isinstance(data, dict) else {}
 
     async def get_episodes(self, media: str, simkl_id: int) -> List[Dict[str, Any]]:
         """media: 'tv' | 'anime'. Returns SIMKL's episode list (season/episode/title/date/aired)."""
+        simkl_id = _path_id(simkl_id)
         try:
-            data = await self._request("GET", f"/{media}/episodes/{simkl_id}", params={"extended": "full"}, retries=1)
+            data = await self._request("GET", f"/{media}/episodes/{simkl_id}", params={"extended": "full"}, retries=1,
+                                       group="episodes", what=f"episode list of {media} title {simkl_id}")
+        except SimklReplyTooLarge:
+            raise  # not "no episodes": the caller keeps the stored list and says so
         except SimklError as e:
             logger.debug(f"Episode list for {media}/{simkl_id} failed: {e}")
             return []
@@ -565,7 +711,8 @@ class SimklClient:
         async def one(kind: str) -> Any:
             try:
                 return await self._request(
-                    "GET", f"/search/{kind}", params={"q": query, "limit": limit, "extended": "full"}, retries=0
+                    "GET", f"/search/{kind}", params={"q": query, "limit": limit, "extended": "full"}, retries=0,
+                    group="discovery", what=f"search of {kind} titles"
                 )
             except SimklError as e:
                 logger.warning(f"SIMKL search ({kind}) failed: {e}")
@@ -612,67 +759,64 @@ class SimklClient:
     async def lookup_by_id(self, **ids) -> List[Dict[str, Any]]:
         """GET /search/id?imdb=...|tmdb=...&type=show|movie — resolve external ids to SIMKL ids."""
         try:
-            data = await self._request("GET", "/search/id", params=ids, retries=0)
+            data = await self._request("GET", "/search/id", params=ids, retries=0, group="discovery",
+                                       what="lookup of a title by its external id")
         except SimklError:
             return []
         return data if isinstance(data, list) else ([data] if isinstance(data, dict) and data else [])
 
+    # --- public data files (data.simkl.in): trending lists and calendars --------------------------------------------
+
+    async def get_data_file(self, url: str, *, what: str, parse: Callable[[Any], Any]) -> Any:
+        """`parse(JSON)` of a public CDN file, kept between calls: within the file's own max-age no request is made;
+        after it the request carries If-None-Match / If-Modified-Since, and a 304 keeps the stored result without
+        reading or parsing anything (the file is a few MB for a calendar). A failed request raises, and the stored
+        result stays for the next try. What is kept is the parsed result, not the file."""
+        copy = self._files.get(url)
+        now = time.monotonic()
+        if copy is not None and now < copy.fresh_until:
+            return copy.value
+        headers: Dict[str, str] = {}
+        if copy is not None and copy.etag:
+            headers["If-None-Match"] = copy.etag
+        if copy is not None and copy.last_modified:
+            headers["If-Modified-Since"] = copy.last_modified
+        resp = await self._request("GET", url, auth=False, retries=0, group="discovery", what=what,
+                                   headers=headers or None, raw=True)
+        fresh_until = time.monotonic() + max_age(resp.headers.get("cache-control"))
+        if resp.status_code == 304 and copy is not None:
+            copy.fresh_until = fresh_until
+            return copy.value
+        value = parse(self._decode(resp))
+        self._files[url] = _FileCopy(value=value, etag=resp.headers.get("etag"),
+                                     last_modified=resp.headers.get("last-modified"), fresh_until=fresh_until)
+        return value
+
     async def get_trending(self, media: str = "tv", interval: str = "week", size: int = 100) -> List[Dict[str, Any]]:
         """Public trending lists (CDN files, not rate limited). media: tv | anime | movies."""
-        candidates = [
-            f"{SIMKL_DATA_URL}/discover/trending/{media}/{interval}_{size}.json",
-            f"{SIMKL_DATA_URL}/discover/trending/{media}/{interval}_100.json",
-            f"{SIMKL_DATA_URL}/discover/trending/{media}/{interval}_500.json",
-        ]
-        for url in dict.fromkeys(candidates):
+        candidates = [(n, f"{SIMKL_DATA_URL}/discover/trending/{media}/{interval}_{n}.json")
+                      for n in (size, 100, 500)]
+        too_large_at = None  # the size of the list that was over the limit: only smaller ones are tried after it
+        for n, url in dict.fromkeys(candidates):
+            if too_large_at is not None and n >= too_large_at:
+                continue
             try:
-                data = await self._request("GET", url, auth=False, retries=0)
+                data = await self.get_data_file(url, what=f"trending {media} list of {n} titles ({interval})",
+                                                parse=lambda d: _trending_items(d, media))
             except SimklError as e:
                 logger.debug(f"Trending fetch {url} failed: {e}")
+                if isinstance(e, SimklReplyTooLarge):
+                    too_large_at = n
                 continue
-            if isinstance(data, list):
+            if data:
                 return data
-            if isinstance(data, dict):
-                for key in ("items", "results", media, "tv", "anime", "movies"):
-                    if isinstance(data.get(key), list):
-                        return data[key]
         return []
 
-    async def get_upcoming_calendar(self) -> Dict[str, Any]:
-        """Upcoming TV + anime releases for the user's list ({"new_episodes": {day: {...}}})."""
-        combined: Dict[str, Any] = {"new_episodes": {}}
-        if not self.access_token:
-            return combined
-        for name in ("tv", "anime"):
-            try:
-                data = await self._request("GET", f"/{name}/calendar", retries=0)
-            except SimklError as e:
-                logger.debug(f"Calendar {name} failed: {e}")
-                continue
-            if not isinstance(data, dict):
-                continue
-            for day_k, day_v in (data.get("new_episodes") or {}).items():
-                if day_k not in combined["new_episodes"]:
-                    combined["new_episodes"][day_k] = day_v
-                else:
-                    existing = (combined["new_episodes"][day_k].get("items") or {}).get("all", [])
-                    extra = ((day_v or {}).get("items") or {}).get("all", [])
-                    combined["new_episodes"][day_k].setdefault("items", {})["all"] = existing + extra
-        return combined
-
-    async def _get_airing(self, media: str) -> List[Dict[str, Any]]:
-        try:
-            data = await self._request("GET", f"/{media}/airing", retries=0)
-        except SimklError as e:
-            logger.debug(f"/{media}/airing failed: {e}")
-            return []
-        return data if isinstance(data, list) else []
-
-    async def get_airing_tv(self) -> List[Dict[str, Any]]:
-        return await self._get_airing("tv")
-
-    async def get_airing_anime(self) -> List[Dict[str, Any]]:
-        return await self._get_airing("anime")
+    async def get_calendar_file(self, kind: str, parse: Callable[[Any], Any]) -> Any:
+        """`parse(list)` of SIMKL's public calendar of `kind` ("tv", "anime"): every episode about to air in the
+        next five weeks, with its moment, for every title SIMKL knows (not only yours)."""
+        return await self.get_data_file(f"{SIMKL_DATA_URL}/calendar/{kind}.json", what=f"calendar of {kind} releases",
+                                        parse=parse)
 
     # --- sync writes ----------------------------------------------------------
 

@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 
-from penguwatch.catalog import CatalogError, load_catalog, refresh_untouched
+from penguwatch.catalog import CatalogError, load_catalog
 from penguwatch.config import BOOTSTRAP_KEYS, AppConfig, WebhookConfig, WebhookItem, webhook_id
 from penguwatch.drivers import DRIVERS
 from penguwatch.drivers.base import state_key
@@ -330,6 +330,7 @@ async def refresh_catalogue(repository) -> list:
     except CatalogError as e:
         _log.error(f"The packaged catalogue cannot be read ({e}); no service was refreshed")
         return []
+    from penguwatch.db.services import refresh_untouched
     async with repository.write() as db:
         changed = await refresh_untouched(db, catalog)
     if changed:
@@ -351,7 +352,7 @@ async def _hand_over(db, result: ReadResult, catalog: Optional[List[ServiceConfi
                      notes: List[str]) -> None:
     """The parts of the file that are not settings, inside the import's transaction."""
     from penguwatch.db.ratings import import_rating_sources
-    from penguwatch.db.services import same_refreshable, seed_services
+    from penguwatch.db.services import mark_unlisted_services_edited, same_refreshable, seed_services, services_table_empty
 
     by_id = {s.id: s for s in catalog} if catalog is not None else None
     if result.services is not None:
@@ -362,15 +363,11 @@ async def _hand_over(db, result: ReadResult, catalog: Optional[List[ServiceConfi
         await seed_services(db, untouched, user_edited=False)
         await seed_services(db, edited, user_edited=True)
     elif catalog:
-        empty = (await (await db.execute("SELECT COUNT(*) FROM services")).fetchone())[0] == 0
-        if empty:
+        if await services_table_empty(db):
             await seed_services(db, catalog, user_edited=False)
-    if by_id is None:  # no catalogue to compare with: nothing may be refreshed, so every service is the user's
-        await db.execute("UPDATE services SET user_edited = 1")
-    else:  # a service the catalogue does not have was added by the user (the tab or the API)
-        marks = ", ".join("?" for _ in by_id)
-        await db.execute(f"UPDATE services SET user_edited = 1 WHERE id NOT IN ({marks})" if by_id
-                         else "UPDATE services SET user_edited = 1", tuple(by_id))
+    # no catalogue to compare with: nothing may be refreshed, so every service is the user's; otherwise a service the
+    # catalogue does not have was added by the user (the tab or the API)
+    await mark_unlisted_services_edited(db, None if by_id is None else list(by_id))
     report += await import_rating_sources(db, result.rating_sources or [])
     for (driver, option), value in result.credentials.items():
         key = state_key(driver, option)

@@ -1,13 +1,30 @@
 """iCal helpers: text escaping, line folding and the billing events (renewals, cancel-by reminders)."""
 
 import re
-from datetime import date, timedelta
-from typing import Iterable, List
+from datetime import date, datetime, timedelta, timezone
+from typing import Iterable, List, Optional
 
 from penguwatch.models import OptimizerRecommendation as Rec
 
 FOLD_OCTETS = 75  # RFC 5545: content lines are folded at 75 octets, continuation lines start with a space
 CANCEL_STATUSES = ("consider_cancel", "decide_soon")  # the optimizer says to cancel (see optimizer/planner.py)
+
+
+DEFAULT_RUNTIME_MINUTES = 30  # an episode's length in the feed when the title's runtime is unknown
+
+
+def utc_stamp(instant: Optional[str], plus_minutes: int = 0) -> Optional[str]:
+    """An instant ("2026-11-26T15:26:00Z") as an iCal UTC date-time ("20261126T152600Z"), `plus_minutes` later; None
+    when it is not a valid instant."""
+    if not instant:
+        return None
+    try:
+        moment = datetime.fromisoformat(instant.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        return None
+    return (moment.astimezone(timezone.utc) + timedelta(minutes=plus_minutes)).strftime("%Y%m%dT%H%M%SZ")
 
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # RFC 5545 TEXT: no control characters (a tab is allowed)

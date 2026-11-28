@@ -9,7 +9,7 @@ from typing import Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from penguwatch.models import Household, NormalIds, ShowStatus
+from penguwatch.models import Household, RequestIds, ShowStatus
 
 IdList = List[int]
 
@@ -20,7 +20,7 @@ class TidyMove(BaseModel):
 
 
 class TidySequel(BaseModel):
-    ids: NormalIds = Field(min_length=1)  # the sequel's ids, as the tidy suggestion gave them
+    ids: RequestIds = Field(min_length=1)  # the sequel's ids, as the tidy suggestion gave them
     title: str = Field(default="Sequel", max_length=300)
     parent_id: Optional[int] = None
 
@@ -63,7 +63,7 @@ class ServiceToggleRequest(BaseModel):
 class DiscoverAddRequest(BaseModel):
     title: str = Field(default="New title", max_length=300)
     year: Optional[int] = Field(default=None, ge=1880, le=2200)
-    ids: NormalIds = Field(default_factory=dict)  # as the discovered item gave them
+    ids: RequestIds = Field(default_factory=dict)  # as the discovered item gave them
     media_type: Literal["show", "anime", "movie"] = "show"
     status: ShowStatus = ShowStatus.PLANTOWATCH
     household: Household = Field(default_factory=list)  # member ids; empty: the first member

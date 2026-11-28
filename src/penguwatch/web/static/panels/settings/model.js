@@ -27,7 +27,7 @@ export function fmt(spec, v, driverLabel = (n) => n) {
   if (spec.type === "choice" || spec.type === "theme") return (spec.choice_labels && spec.choice_labels[v]) || String(v);
   if (spec.type === "driver") return driverLabel(v);
   if (spec.type === "names" && Array.isArray(v)) return v.map((p) => (p && typeof p === "object" ? p.name : p)).join(", ");
-  if (Array.isArray(v)) return v.map((x) => (spec.type === "drivers" ? driverLabel(x) : x)).join(", ");
+  if (Array.isArray(v)) return v.map((x) => (spec.type === "drivers" ? driverLabel(x) : spec.type === "tabs" ? ((spec.choice_labels || {})[x] || x) : x)).join(", ");
   if (isNumeric(spec)) return spec.unit ? `${tidy(v)} ${spec.unit}` : String(tidy(v));
   return String(v);
 }

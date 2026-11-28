@@ -31,8 +31,12 @@ scripts/test-ui.sh -k token -x  # pytest arguments; --command <cmd...> runs a co
 `tests/ui/runner/` is shared byte for byte with the maintainer's other dashboard project, so both build the identical
 image (change it there first). Building is the only step with network access; the tests run in a throwaway container with
 `--network none`, no capabilities, a read-only root and a tmpfs `/tmp`, with a memory cap, a pids limit and a `--timeout`
-(`PENGUWATCH_TEST_TIMEOUT`, `PENGUWATCH_TEST_MEMORY`). Test images are tagged per work tree and carry the label
-`penguwatch.test-tree`; after a build the work tree's older images are removed (`scripts/lib-test-image.sh`). The runs go one
+(`PENGUWATCH_TEST_TIMEOUT`, `PENGUWATCH_TEST_MEMORY`), and a low CPU weight (`--cpu-shares 256`, cgroup `cpu.weight`
+about 10 against the default 100; `PENGUWATCH_TEST_CPU_SHARES`) so a test run gives way to the apps on the same host when
+it is busy. All three test scripts (`test.sh`, `test-ui.sh`, `test-container.sh` with Podman) build through
+`scripts/lib-test-image.sh`: images are tagged per work tree, run by id, and carry the labels `penguwatch.test-tree` (`<image name>.<key>`, so one script's build never removes another's image) and
+`penguwatch.test-root` (the work tree's path); after a build the work tree's older images, and the images of work trees
+that no longer exist, are removed, so test runs leave no dangling images behind. A multi-stage build (`test-container.sh`, `deploy.sh`) first builds each builder stage on its own (`build_test_stages`, tagged `<name>-<stage>:<key>`), because podman otherwise keeps every builder stage's last image as an untagged orphan. The runs go one
 after another (no pytest-xdist). The three files are skipped in the normal unit suite unless `PENGUWATCH_UI_SMOKE=1`
 is set, which `Dockerfile.ui` does. CI runs them in the `runner-image` and `ui` jobs.
 
@@ -61,6 +65,10 @@ is set, which `Dockerfile.ui` does. CI runs them in the `runner-image` and `ui` 
   A helper two files need goes in `lib.mjs`; a step file never declares a top-level helper of its own that another file or
   `lib.mjs` has (`test_ui_steps.py` and the runner both check). Choose selectors by id or `data-` attribute, read from the
   panel's HTML and JS. `chromiumOnly: "<reason>"` skips a step in Firefox (for CDP-only calls such as `emulateMediaFeatures`).
+- **Repeating one step:** `PENGUWATCH_SMOKE_ONLY=<text>` runs only the steps whose label (`panel:watchlist: <name>`) contains the text (default: all; `panel:watchlist` is that whole file), and
+  `PENGUWATCH_SMOKE_THROTTLE=<n>` makes Chromium n times slower (CDP CPU throttling) to mimic a loaded machine. Pass them into the
+  container with `scripts/test-ui.sh --command env PENGUWATCH_SMOKE_ONLY="Library pages" python -m pytest -q -p no:cacheprovider
+  tests/test_ui_smoke.py -k "test_dashboard_in_headless_browser and demo and not firefox"` (the `demo` run's id is `demo`).
 - **Firefox pass:** `PENGUWATCH_BROWSER=firefox` is set by the `demo-firefox` run only; to try a step there, add its file
   to `FIREFOX_FILES`. `PENGUWATCH_SMOKE_SHOTS=1` is read as `SHOTS` for extra screenshots a step may take.
 
@@ -94,28 +102,43 @@ penguwatch/
 │   ├── components.py           # the component contract: Component, Context, run_components
 │   ├── notify_component.py, telemetry_component.py   # components that sit beside the module they run
 │   ├── cli.py, paths.py        # the `penguwatch` command; per-user config and data folders
+│   ├── doctor.py, service.py   # `penguwatch doctor` (offline checks) and `penguwatch service` (native service installer)
 │   ├── config.py               # YAML config + EnvOverrides, the typed, validated environment variables
 │   ├── config.example.yaml     # copy of the root config.example.yaml (a test keeps them identical)
+│   ├── envfile.py, secrets.py  # penguwatch.env of a native install; secrets.json, the Settings tab's write-only secrets
 │   ├── models.py               # Pydantic models
 │   ├── security.py             # this app's profile for homeguard: CSP, public paths, calendar key
 │   ├── api/                    # REST API, one module per domain, listed in __init__.ROUTERS and mounted by
 │   │                           #   router.py; schemas.py holds validated request bodies, deps.py the AppContainer
-│   │                           #   and Depends providers, component.py installs the container
+│   │                           #   and Depends providers, component.py installs the container, stable.py marks
+│   │                           #   the documented routes
 │   ├── db/                     # repository (a facade of mixins: shows, episodes, services, titles, views,
-│   │                           #   outbox, reports, state), schema.py, numbered migrations/, storage.py (component)
-│   ├── drivers/                # base.py (capabilities, neutral types), __init__.py (the registry), one package
-│   │                           #   per driver: simkl/ (client, auth, mapper, payloads, service: the capabilities)
+│   │                           #   outbox, reports, state, settings, ratings, prices, history), schema.py,
+│   │                           #   numbered migrations/, storage.py (component), showquery.py (ShowQuery, where, order_by: pure)
+│   ├── drivers/                # base.py (capabilities, neutral types), __init__.py (the registry), guard.py and
+│   │                           #   ratelimit.py (shared by the HTTP clients), sync_options.py (the sync options an account driver inherits),
+│   │                           #   one package per driver: simkl/, tvmaze/, local/ (client, auth, mapper, payloads, service: the capabilities)
 │   ├── sync/                   # the generic sync engine: engine (orchestration), pull, push (outbox), actions,
-│   │                           #   enrich (catalogue chain), titles (neutral -> stored), ops, backoff, active
-│   │                           #   (running drivers), component.py (drivers + engine), worker.py (background sync)
-│   ├── optimizer/              # engine (scores, verdicts), bundles, plannable, planner (rotation plan): pure;
-│   │                           #   component.py builds the engine
-│   ├── library.py, interest.py, insights.py, textsearch.py   # pure rules, tested alone
+│   │                           #   enrich (catalogue chain: details, episode_lists, schedule, flags), add_title (the add-a-title use case), titles (neutral -> stored), ops, backoff, active
+│   │                           #   (running drivers), airwaker (an episode counts
+│   │                           #   as aired at its minute), summary (credential-free sync state), component.py
+│   │                           #   (drivers + engine), worker.py (background sync)
+│   ├── settings/               # the Settings tab: registry (what it shows), manager, validate, hub (live changes),
+│   │                           #   env rule, document, importer (one-time import of the 0.15 settings), check
+│   ├── catalog/                # the built-in streaming-services catalogue (services.yaml) and its refresh
+│   ├── mcp/                    # the read-only MCP endpoint: protocol (JSON-RPC), tools, route
+│   ├── optimizer/              # bundles, plannable, planner (rotation plan), renewal, status: pure; engine.py
+│   │                           #   (scores, verdicts) is not: it takes a DatabaseRepository; component.py builds it
+│   ├── library.py, interest.py, insights.py, history.py, textsearch.py, release.py, servicematch.py, pick.py
+│   │                           # rules and shaping with no I/O, tested alone. Pure: interest, insights, history,
+│   │                           #   textsearch, release, servicematch, pick (they import only models or nothing).
+│   │                           #   library.py is rules too, but imports drivers.base, ratings and release
 │   ├── ratings.py, events.py   # rating sources (models, scales, title matching) and the event names and envelope
 │   ├── webhooks.py, webhooks_component.py   # signed, bounded event delivery, and the component that runs it
 │   ├── observability.py        # in-process metrics, request ids, JSON logs, Prometheus text
 │   ├── telemetry.py, grafana.py   # OpenTelemetry export and the Grafana links
-│   ├── notify.py, activity.py, clock.py, pwa.py
+│   ├── memory.py               # how much memory the app uses against the container's cap
+│   ├── notify.py, activity.py, clock.py (now, today, iso, older_than), pace.py (how aggressive the upkeep is), pwa.py
 │   ├── ui.py                   # finds the dashboard's tab and dialog folders (see docs/ui.md)
 │   └── web/                    # the page shell, design tokens and components, js/ (the shell's ES modules),
 │                               #   panels/<tab>/ and dialogs/<id>/ (markup, module, styles per folder)

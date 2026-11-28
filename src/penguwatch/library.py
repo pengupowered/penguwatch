@@ -1,7 +1,7 @@
 """Rules for turning a create request plus a catalogue's details (drivers.base.Title) into a Show.
 
 Everything here is pure (no I/O, no global state), so each rule can be tested on its own.
-The API layer (api/titles.py) does the lookups and persistence and calls these in order:
+sync/add_title.py does the lookups and persistence and calls these in order:
 
     search_media_types -> pick_search_match  (find the catalogue's title from a name)
     merge_details                            (request fields + catalogue details -> one set of fields)
@@ -15,7 +15,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from penguwatch import clock
 from penguwatch.drivers.base import Title
 from penguwatch.models import MediaType, Show, ShowCreateRequest, ShowStatus
-from penguwatch.ratings import builtin_rating_columns
+from penguwatch.neutral.titles import ratings_columns
+from penguwatch.release import has_aired
 from penguwatch.textsearch import clean_alt_titles, clean_en_title
 
 DEFAULT_RUNTIME = {MediaType.MOVIE: 110, MediaType.ANIME: 24, MediaType.SHOW: 45}
@@ -29,9 +30,9 @@ def search_media_types(media_type: Optional[MediaType]) -> Tuple[str, ...]:
 
 
 _REFS = (
-    (re.compile(r"themoviedb\.org/(tv|movie)/(\d+)", re.I), "tmdb"),
-    (re.compile(r"imdb\.com/title/(tt\d{6,})", re.I), "imdb"),
-    (re.compile(r"^(tt\d{6,})$", re.I), "imdb"),
+    (re.compile(r"themoviedb\.org/(tv|movie)/(\d{1,12})(?!\d)", re.I | re.A), "tmdb"),
+    (re.compile(r"imdb\.com/title/(tt\d{6,12})(?!\d)", re.I | re.A), "imdb"),
+    (re.compile(r"\A(tt\d{6,12})\Z", re.I | re.A), "imdb"),
 )
 _REF_MEDIA = {"tv": "show", "movie": "movie"}
 
@@ -86,30 +87,8 @@ def parse_tmdb_id(ids: Dict[str, Any], current: Optional[int]) -> Optional[int]:
         return current
 
 
-def extract_ratings(
-    title: Title, media_type: MediaType, imdb_rating: Optional[float]
-) -> Tuple[Optional[float], Optional[float], Optional[int]]:
-    """Returns (imdb_rating, simkl_rating, imdb_votes): the built-in sources' columns. Anime without an IMDb score
-    takes the stand-in the catalogue gives for it (MyAnimeList), else the other built-in score."""
-    columns = builtin_rating_columns()
-    values: Dict[str, Any] = {}
-    stand_ins: Dict[str, Any] = {}
-    for source, reading in title.ratings.items():
-        if source not in columns:
-            continue
-        column, votes_column = columns[source]
-        if reading.fallback:
-            stand_ins[column] = reading.value
-            continue
-        values[column] = reading.value
-        if votes_column:
-            values[votes_column] = reading.votes
-    imdb_rating = values.get("imdb_rating") or imdb_rating
-    votes = values.get("imdb_votes")
-    simkl_rating = values.get("simkl_rating")
-    if media_type == MediaType.ANIME and not imdb_rating:
-        imdb_rating = stand_ins.get("imdb_rating") or simkl_rating
-    return imdb_rating, simkl_rating, votes
+# The built-in rating columns Merged carries (neutral.titles.ratings_columns fills them)
+RATING_COLUMNS = ("imdb_rating", "imdb_votes", "imdb_rating_source", "simkl_rating", "simkl_votes")
 
 
 @dataclass
@@ -128,6 +107,9 @@ class Merged:
     imdb_rating: Optional[float] = None
     simkl_rating: Optional[float] = None
     imdb_votes: Optional[int] = None
+    imdb_rating_source: Optional[str] = None
+    simkl_votes: Optional[int] = None
+    released_on: Optional[str] = None
     total_episodes: int = 0
     aired_episodes: int = 0
     ids: Dict[str, Any] = field(default_factory=dict)
@@ -155,8 +137,11 @@ def merge_details(payload: ShowCreateRequest, details: Optional[Title], media_ty
     m.poster = details.poster or m.poster
     m.banner = details.banner or m.banner
     m.genres = list(dict.fromkeys(m.genres + [g for g in details.genres if g]))
+    m.released_on = details.released_on
     if details.total_episodes:
-        m.total_episodes = m.aired_episodes = details.total_episodes
+        # details give a total, not what has aired: every episode counts only for a title that is out
+        m.total_episodes = details.total_episodes
+        m.aired_episodes = details.total_episodes if has_aired(m.released_on, None, m.year, clock.today()) else 0
     m.runtime = parse_runtime(details.runtime)
     m.is_ended = str(details.status or "").lower() == "ended"
     ids = details.ids
@@ -165,7 +150,11 @@ def merge_details(payload: ShowCreateRequest, details: Optional[Title], media_ty
     tmdb = parse_tmdb_id(ids, m.ids.get("tmdb"))
     if tmdb:
         m.ids["tmdb"] = tmdb
-    m.imdb_rating, m.simkl_rating, m.imdb_votes = extract_ratings(details, media_type, m.imdb_rating)
+    # the built-in ratings as enrichment would store them over the request's (a typed IMDb value: no source, no votes)
+    typed = Show(title=m.title, media_type=media_type, imdb_rating=m.imdb_rating)
+    ratings = ratings_columns(details, typed)
+    for column in RATING_COLUMNS:
+        setattr(m, column, ratings.get(column, getattr(typed, column)))
     return m
 
 
@@ -192,7 +181,11 @@ def assemble_show(
     if media_type == MediaType.ANIME and "Anime" not in genres:
         genres.append("Anime")
     if media_type == MediaType.MOVIE:
-        total = aired = 1
+        # a movie has aired once it is out; one typed in by hand (no catalogue details) is taken as out unless its
+        # year is still to come
+        out = has_aired(merged.released_on, None, merged.year, clock.today()) or (
+            not merged.enriched and not (merged.year and merged.year > clock.today().year))
+        total, aired = 1, 1 if out else 0
         ended = True
     status, watched = normalize_status(media_type, payload.status, payload.watched_episodes)
     return Show(
@@ -201,6 +194,7 @@ def assemble_show(
         status=status, priority=payload.priority, household=list(payload.household),
         overview=merged.overview, poster=merged.poster, banner=merged.banner, genres=genres,
         imdb_rating=merged.imdb_rating, imdb_votes=merged.imdb_votes, simkl_rating=merged.simkl_rating,
+        imdb_rating_source=merged.imdb_rating_source, simkl_votes=merged.simkl_votes, released_on=merged.released_on,
         total_episodes=total, aired_episodes=aired, watched_episodes=watched,
         runtime_minutes=merged.runtime or DEFAULT_RUNTIME[media_type],
         is_ended=ended,

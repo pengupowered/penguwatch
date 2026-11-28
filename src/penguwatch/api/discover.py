@@ -27,8 +27,8 @@ from penguwatch.db.repository import DatabaseRepository
 from penguwatch.optimizer import bundles
 from penguwatch.sync.active import ActiveDrivers
 from penguwatch.sync.engine import SyncEngine
-from penguwatch.sync.titles import rating_fields
-from penguwatch.api.titles import _create_title
+from penguwatch.neutral.titles import ratings_columns
+from penguwatch.sync.add_title import create_title
 from fastapi import APIRouter, Depends
 from penguwatch.security import rate_limit
 
@@ -39,10 +39,13 @@ router = APIRouter(tags=["Discover"])
 
 def catalog_entry(title: Title) -> Dict[str, Any]:
     """A discovered title as the page shows it: its ids, the basics, the built-in ratings, rank and watchers."""
-    ratings = rating_fields(title)
+    ratings = ratings_columns(title)
     return {
         "ids": dict(title.ids), "media_type": title.media_type, "title": title.title, "year": title.year,
         "poster": title.poster, "overview": title.overview, "network": title.network, "genres": list(title.genres),
+        "released_on": title.released_on,
+        # None while the catalogue gives no date (a trending file's item may not): the page shows no badge then
+        "is_released": None if not title.released_on else title.released_on <= clock.today().isoformat(),
         **{column: value for column, value in ratings.items() if not column.endswith("_votes")},
         "rank": title.extra.get("rank"), "watchers": title.extra.get("watchers"),
     }
@@ -209,4 +212,4 @@ async def discover_add(
         poster=payload.poster,
         overview=payload.overview,
     )
-    return await _create_title(req, repo, sync, c.background)
+    return await create_title(req, repo, sync, c.background)

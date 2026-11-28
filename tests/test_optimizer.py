@@ -39,6 +39,7 @@ async def test_optimizer_recommendations_and_rotation(tmp_path):
     await repo.upsert_show(
         Show(
             title="The Last of Us",
+            year=2023,
             network="Max",
             service_id="max",
             status=ShowStatus.PLANTOWATCH,

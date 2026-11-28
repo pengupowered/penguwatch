@@ -162,7 +162,7 @@ BUILTIN_SOURCES: List[RatingSource] = [
 
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 # Formats checked for the providers that have a well-known one; any other provider's id is a number or a short text
-ID_FORMATS = {"imdb": re.compile(r"^tt\d{1,12}$")}
+ID_FORMATS = {"imdb": re.compile(r"tt\d{1,12}", re.ASCII)}
 
 
 class RatingMatch(BaseModel):

@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import pytest
 
 from penguwatch import clock
-from penguwatch.db.episodes import format_episode_code
+from penguwatch.neutral.episodes import format_episode_code
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import MediaType, Show, ShowStatus
 from tests.test_api import setup_test_app  # noqa: F401  (fixture)

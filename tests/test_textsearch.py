@@ -3,7 +3,7 @@
 import pytest
 
 from penguwatch.textsearch import (
-    build_search_text, clean_alt_titles, clean_en_title, compact, normalize, strip_accents, MAX_ALT_TITLES,
+    build_search_text, clean_alt_titles, clean_en_title, compact, initials, initials_token, normalize, strip_accents, MAX_ALT_TITLES,
 )
 
 
@@ -42,10 +42,11 @@ def test_empty_and_non_latin_text():
 
 def test_search_text_has_fields_and_a_compact_copy():
     text = build_search_text("Re:Zero", "Re:Zero - Starting Life", ["Re Zero kara"], "Crunchyroll", ["Anime", "Fantasy"])
-    spaced, packed = text.split("\n\n")
+    spaced, packed, initial_tokens = text.split("\n\n")
     assert spaced.split("\n") == ["re zero", "re zero starting life", "re zero kara", "crunchyroll", "anime", "fantasy"]
     assert "rezerostartinglife" in packed
     assert "rezero" in packed.split("\n")
+    assert initial_tokens.split("\n") == [initials_token(i) for i in ("rz", "rzsl", "rzk")]
 
 
 def test_clean_en_title_drops_restatements():
@@ -66,3 +67,23 @@ def test_strip_accents_keeps_case_and_punctuation():
     assert strip_accents("Shōgun: Ørsted & Æther") == "Shogun: Orsted & Aether"
     assert strip_accents("ŁÓDŹ") == "LODZ"
     assert strip_accents("Plain") == "Plain" and strip_accents("葬送") == "葬送"
+
+
+# --- initials -------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name, letters", [
+    ("Saturday Night Live", "snl"), ("How I Met Your Mother", "himym"), ("Game of Thrones", "got"),
+    ("The Office", "to"),  # articles count
+    ("2 Broke Girls", "2bg"), ("SNL50: Beyond Saturday Night", "sbsn"),  # a number is a word, digits count
+    ("Law & Order", "lo"), ("Re:Zero", "rz"), ("Pokémon Concierge", "pc"), ("Shōgun Ōoku", "so"),
+    ("Lost", ""), ("  ", ""), (None, ""), ("!!! ???", ""),  # one word or none: nothing to match
+    ("葬送の フリーレン", "葬フ"),
+])
+def test_initials(name, letters):
+    assert initials(name) == letters
+
+
+def test_initials_in_the_search_text_never_match_a_plain_substring():
+    text = build_search_text("Saturday Night Live", None, [], None, [])
+    assert "snl" not in text and "sn" not in text
+    assert initials_token("snl") in text and initials_token("sn") not in text

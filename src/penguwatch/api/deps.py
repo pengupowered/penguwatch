@@ -1,9 +1,9 @@
 """Shared API plumbing: the AppContainer, its request-scoped providers and small request helpers."""
 
-import asyncio
 from dataclasses import dataclass, field
 from typing import Any
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from penguwatch.background import spawn  # noqa: F401 (the routes' fire-and-forget helper)
 from penguwatch.models import Show
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.optimizer.engine import SubscriptionOptimizer
@@ -54,12 +54,17 @@ def get_config(c: AppContainer = Depends(get_container)) -> AppConfig:
     return c.config
 
 
-def _spawn(background: set, coro):
-    """Fire-and-forget task that is kept referenced until done."""
-    task = asyncio.create_task(coro)
-    background.add(task)
-    task.add_done_callback(background.discard)
-    return task
+READER_NO_REFRESH = ("The read token reads what is stored; asking the outside services again (refresh) needs the "
+                     "access token.")
+
+
+def owner_refresh(request: Request, refresh: bool = Query(False)) -> bool:
+    """A route's `refresh` query flag (ask the outside service now instead of using the stored copy), refused with a
+    403 to the read token: it would spend the owner's credentials and shared rate limits. Without the flag the read
+    token reads as before."""
+    if refresh and (request.scope.get("homeguard") or {}).get("auth") == "reader":
+        raise HTTPException(status_code=403, detail=READER_NO_REFRESH)
+    return refresh
 
 
 def unprocessable(loc, message: str) -> HTTPException:
@@ -67,7 +72,7 @@ def unprocessable(loc, message: str) -> HTTPException:
     return HTTPException(status_code=422, detail=[{"type": "value_error", "loc": list(loc), "msg": message}])
 
 
-async def _show_or_404(repo: DatabaseRepository, show_id: int) -> Show:
+async def show_or_404(repo: DatabaseRepository, show_id: int) -> Show:
     show = await repo.get_show_by_id(show_id)
     if not show:
         raise HTTPException(status_code=404, detail="Show not found")

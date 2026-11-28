@@ -51,7 +51,7 @@ class SectionSpec(_Model):
 
 
 FieldType = Literal["number", "integer", "boolean", "text", "choice", "timezone", "theme", "names", "hour", "driver",
-                    "drivers", "list", "object", "map"]
+                    "drivers", "tabs", "list", "object", "map"]
 
 
 class Constraints(_Model):
@@ -203,6 +203,7 @@ class SettingsState(_Model):
     secrets: Dict[str, SecretState]  # "notify.url" always; "webhook.<id>.url" / ".secret" per webhook item
     about: About
     token_set: bool  # the page's banner: no token = anyone who can reach the port may change settings
+    short_token: bool = False  # a token is set but has fewer than 20 characters: the banner says to use a longer one
 
 
 class SettingsValues(_Model):

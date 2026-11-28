@@ -26,11 +26,17 @@ from typing import Any, Dict, Optional
 
 from pydantic import ValidationError
 
-from penguwatch import __version__
+from penguwatch import __version__, telemetry
 from penguwatch.mcp.tools import TOOLS, Tool, ToolFailure
 from penguwatch.observability import metrics
 
 _log = logging.getLogger("penguwatch.mcp")
+
+
+def _count(tool: str, outcome: str) -> None:
+    """One tool call: /metrics (penguwatch_mcp_calls_total) and OpenTelemetry (penguwatch.mcp.calls) count it together."""
+    metrics.observe_mcp(tool, outcome)
+    telemetry.MCP_CALLS.add(1, {"tool": tool, "outcome": outcome})
 
 SUPPORTED_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 LATEST_VERSION = SUPPORTED_VERSIONS[0]
@@ -103,17 +109,17 @@ async def _call_tool(container, params: Any, request_id: Any) -> Reply:
         return _error(200, INVALID_PARAMS, "tools/call needs a tool name.", request_id)
     tool = next((t for t in TOOLS if t.name == params["name"]), None)
     if tool is None:
-        metrics.observe_mcp("unknown", "error")  # never the caller's text as a label
+        _count("unknown", "error")  # never the caller's text as a label
         return _error(200, INVALID_PARAMS, f"Unknown tool '{params['name'][:64]}'.", request_id)
     arguments = params.get("arguments")
     arguments = {} if arguments is None else arguments
     if not isinstance(arguments, dict):
-        metrics.observe_mcp(tool.name, "error")
+        _count(tool.name, "error")
         return _error(200, INVALID_PARAMS, "Arguments must be an object.", request_id)
     try:
         parsed = tool.model.model_validate(arguments)
     except ValidationError as e:
-        metrics.observe_mcp(tool.name, "error")
+        _count(tool.name, "error")
         return _error(200, INVALID_PARAMS, _problem(e), request_id)
     try:
         result, outcome = _tool_result(await tool.handler(container, parsed), error=False), "ok"
@@ -122,7 +128,7 @@ async def _call_tool(container, params: Any, request_id: Any) -> Reply:
     except Exception:  # a bug in a tool: logged here, the caller is told nothing of the inside
         _log.exception("MCP tool %s failed", tool.name)
         result, outcome = _tool_result("The tool failed unexpectedly; see PenguWatch's log.", error=True), "error"
-    metrics.observe_mcp(tool.name, outcome)
+    _count(tool.name, outcome)
     return _result(request_id, result)
 
 

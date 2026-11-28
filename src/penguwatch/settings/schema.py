@@ -43,6 +43,10 @@ def setting_spec(setting: registry.Setting) -> Dict[str, Any]:
     if spec["type"] == "theme":  # the choices are the theme folders found at run time, named on the page by name
         spec["choices"] = list(themes.builtin_ids())
         spec["choice_labels"] = {t.id: t.name for t in themes.builtin_themes()}
+    if spec["type"] == "tabs":  # the choices are the page's tabs (their routes), named by title
+        from penguwatch import ui as page_ui
+        spec["choices"] = [p.route for p in page_ui.ui().panels]
+        spec["choice_labels"] = {p.route: p.title for p in page_ui.ui().panels}
     return spec
 
 

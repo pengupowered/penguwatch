@@ -11,8 +11,8 @@ const FIELD_LABELS = { status: "Status", rating: "Rating", episodes: "Episodes w
 
 function fmtValue(field, v) {
   if (v === null || v === undefined || v === "") return "—";
-  if (field === "status") return STATUS_LABELS[v] || v;
-  if (field === "rating") return `${v}/10`;
+  if (field === "status") return esc(STATUS_LABELS[v] || v);
+  if (field === "rating") return `${esc(v)}/10`;
   return esc(v);
 }
 
@@ -22,6 +22,7 @@ function describeChange(c) {
   if (c.added) extra.push(`+ ${esc(c.added)}`);
   if (c.removed) extra.push(`− ${esc(c.removed)}`);
   if (extra.length) txt += ` <span class="muted">(${extra.join("; ")})</span>`;
+  if (c.keep_note) txt += `<br><span class="muted">${esc(c.keep_note)}</span>`;
   return txt;
 }
 

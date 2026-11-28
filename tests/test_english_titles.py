@@ -10,22 +10,12 @@ from httpx import ASGITransport, AsyncClient
 
 from penguwatch import clock
 from penguwatch.db.migrations import MIGRATIONS, run_migrations
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.main import app
 from penguwatch.models import MediaType, Show, ShowStatus
 from penguwatch.drivers.simkl.mapper import parse_show_item, title_names
-from penguwatch.sync import enrich
 
 from tests.test_migrations import LEGACY_SQL
 from tests.test_simkl_politeness import add_shows, env, no_spacing  # noqa: F401  (fixtures + helper)
-
-
-@pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "titles.db"))
-    await r.initialize()
-    yield r
-    await r.close()
 
 
 async def raw(repo, show_id, column):
@@ -47,7 +37,7 @@ async def test_migration_adds_columns_and_fills_search_text_for_existing_rows(tm
             "INSERT INTO shows (simkl_id, title, network, genres_json) VALUES (1, 'Shōgun', 'Obscure Net', '[\"Drama\"]')"
         )
         await conn.commit()
-        assert (await run_migrations(conn))[-1] == len(MIGRATIONS)
+        assert (await run_migrations(conn))[-1] == MIGRATIONS[-1][0]
         cur = await conn.execute("SELECT en_title, alt_titles_json, search_text FROM shows")
         en_title, alt, text = await cur.fetchone()
     assert en_title is None and alt is None  # alt NULL = never checked
@@ -212,7 +202,7 @@ async def test_failed_details_leave_the_title_unchecked(env, no_spacing):  # noq
 @pytest.fixture
 def now(monkeypatch):
     holder = {"t": clock.utc_now()}
-    monkeypatch.setattr(enrich, "_utcnow", lambda: holder["t"])
+    monkeypatch.setattr(clock, "utc_now", lambda: holder["t"])
     return holder
 
 
@@ -262,7 +252,7 @@ async def test_backfill_respects_back_off_and_logs_remainder(env, no_spacing, no
         await repo.update_show_fields(sid, {"enriched_at": now["t"].isoformat()})
 
     async def get_details(media, simkl_id):
-        return {} if simkl_id == 300 else {"overview": "x"}
+        return {} if simkl_id == 300 else {"overview": "x", "first_aired": "2020-01-01T00:00:00Z"}  # dated: not asked again
 
     client.get_details = get_details
     with caplog.at_level("INFO", logger="penguwatch.sync"):
@@ -371,3 +361,40 @@ def test_frontend_uses_the_shared_title_helper():
     for name in ("panels/watchlist/cards", "dialogs/details/dialog", "panels/upnext/panel", "panels/decide/panel",
                  "panels/watchlist/tidy", "panels/watchlist/tidyassign", "panels/optimizer/planner", "panels/calendar/panel"):
         assert "displayTitle" in (static / f"{name}.js").read_text(encoding="utf-8"), name
+
+
+# ------------------------------------------------------------------ initials
+
+async def test_library_search_matches_a_titles_initials_as_a_whole(repo):
+    await repo.upsert_show(Show(title="Saturday Night Live", ids={"simkl": 20}))
+    await repo.upsert_show(Show(title="Snail Mail", ids={"simkl": 21}))
+    await repo.upsert_show(Show(title="Sousou no Frieren", ids={"simkl": 22}, en_title="Frieren: Beyond Journey's End"))
+    assert await found(repo, "snl") == ["Saturday Night Live"]
+    assert await found(repo, "SNL ") == ["Saturday Night Live"]
+    assert await found(repo, "sn") == ["Snail Mail"]  # not half the library: initials match whole, never in part
+    assert await found(repo, "nl") == []
+    assert await found(repo, "s") == ["Saturday Night Live", "Snail Mail", "Sousou no Frieren"]  # one letter: as before
+    assert await found(repo, "snfbjse") == []  # no such initials
+    assert await found(repo, "fbjse") == ["Sousou no Frieren"]  # every name counts (the English title)
+    assert await found(repo, "snf") == ["Sousou no Frieren"]
+
+
+async def test_initials_follow_a_rename(repo):
+    sid = await repo.upsert_show(Show(title="Alpha Beta", ids={"simkl": 23}))
+    assert await found(repo, "ab") == ["Alpha Beta"]
+    await repo.update_show_fields(sid, {"title": "Gamma Delta"})
+    assert await found(repo, "ab") == [] and await found(repo, "gd") == ["Gamma Delta"]
+
+
+async def test_the_backfill_gives_an_existing_row_its_initials(repo):
+    """A row stored before 0023 has no initials in its search text; the migration's recomputation adds them."""
+    sid = await repo.upsert_show(Show(title="Saturday Night Live", ids={"simkl": 24}))
+    db = await repo.get_connection()
+    old = "saturday night live\n\nsaturdaynightlive"
+    await db.execute("UPDATE shows SET search_text = ? WHERE id = ?", (old, sid))
+    await db.commit()
+    assert await found(repo, "snl") == []
+    import importlib
+    await importlib.import_module("penguwatch.db.migrations.0023_search_initials").migrate(db)
+    await db.commit()
+    assert await found(repo, "snl") == ["Saturday Night Live"]

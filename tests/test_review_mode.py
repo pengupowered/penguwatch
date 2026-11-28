@@ -4,24 +4,15 @@ import json
 import pytest
 import respx
 
-from penguwatch.db.repository import DatabaseRepository
-from penguwatch.models import ServiceConfig, ShowStatus
-from penguwatch.drivers.simkl.client import SimklClient, SIMKL_BASE_URL
-from tests.simkl_helpers import simkl_engine
+from penguwatch.models import ShowStatus
+from penguwatch.drivers.simkl.client import SIMKL_BASE_URL
 
 from tests.test_two_way_sync import ACTIVITIES_1, SEVERANCE, MOVIE, mock_reads
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "review.db"))
-    await repo.initialize([ServiceConfig(id="apple_tv", name="Apple TV+", monthly_cost=9.99, aliases=["Apple TV+"])])
-    client = SimklClient(client_id="cid", access_token="tok")
-    client.retry_base_delay = 0
-    sync = simkl_engine(client, repo)
-    yield repo, client, sync
-    await client.aclose()
-    await repo.close()
+async def env(make_sync_env):
+    return await make_sync_env("review.db")
 
 
 def changed_activities():

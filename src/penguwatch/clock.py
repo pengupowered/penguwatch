@@ -7,7 +7,7 @@ use the configured zone via ``now()`` / ``today()``.
 
 import logging
 import os
-from datetime import date, datetime, timezone, tzinfo
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from typing import Optional
 from zoneinfo import ZoneInfo
 
@@ -47,3 +47,22 @@ def now() -> datetime:
 
 def today() -> date:
     return now().date()
+
+
+def iso(dt: datetime) -> str:
+    """The stored form of an instant: an ISO 8601 string."""
+    return dt.isoformat()
+
+
+def older_than(ts: Optional[str], delta: timedelta, now: Optional[datetime] = None) -> bool:
+    """True when `ts` (ISO) is missing, unreadable or older than `delta` (against `utc_now()`, the clock the
+    *_synced_at / *_at stamps are written with, unless `now` is given)."""
+    if not ts:
+        return True
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return (now or utc_now()) - dt > delta
+    except ValueError:
+        return True

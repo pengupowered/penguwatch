@@ -5,11 +5,15 @@ import html
 import re
 from typing import Any, Dict, List, Optional
 
-from penguwatch.drivers.base import Episode, Ids, RatingReading, ScheduledEpisode, Title, normal_ids
+from penguwatch.drivers.base import Episode, Ids, RatingReading, ScheduledEpisode, Title, image_url, normal_ids
+from penguwatch import clock
+from penguwatch.release import iso_date, local_day, utc_instant
 
 NAME = "tvmaze"
+TVMAZE_IMAGE_HOSTS = ("tvmaze.com",)  # static.tvmaze.com
 SOURCE = "tvmaze"  # the id of TVmaze's built-in rating source
-_TAGS = re.compile(r"<[^>]+>")
+_TAGS = re.compile(r"<[^<>]+>")  # no `<` inside a tag: a long run of `<` or `<a` with no `>` stays linear
+SUMMARY_MAX_CHARS = 50_000  # a real summary is a few hundred characters
 _BREAKS = re.compile(r"</p>|<br\s*/?>", re.IGNORECASE)
 
 
@@ -24,6 +28,7 @@ def plain_text(summary: Any) -> Optional[str]:
     """TVmaze's HTML summary as plain text (paragraphs joined by a space); None when empty."""
     if not isinstance(summary, str):
         return None
+    summary = summary[:SUMMARY_MAX_CHARS]
     text = html.unescape(_TAGS.sub("", _BREAKS.sub(" ", summary)))
     text = " ".join(text.split())
     return text or None
@@ -44,7 +49,7 @@ def show_ids(show: Dict[str, Any]) -> Ids:
 def _image(show: Dict[str, Any]) -> Optional[str]:
     image = show.get("image")
     url = image.get("medium") or image.get("original") if isinstance(image, dict) else None
-    return url if isinstance(url, str) and url.startswith("http") else None
+    return image_url(url, TVMAZE_IMAGE_HOSTS)
 
 
 def _network(show: Dict[str, Any]) -> Optional[str]:
@@ -73,11 +78,18 @@ def show_title(show: Dict[str, Any], akas: Optional[List[Dict[str, Any]]] = None
     return Title(
         media_type=media_type_of(show), title=name.strip(), ids=ids, en_title=name.strip() if (show.get("language") or "") == "English" else None,
         alt_titles=None if akas is None else [{"name": a["name"]} for a in akas if isinstance(a, dict) and a.get("name")],
-        year=_int(premiered[:4]) if isinstance(premiered, str) else None, poster=_image(show),
+        year=_int(premiered[:4]) if isinstance(premiered, str) else None, released_on=iso_date(premiered),
+        poster=_image(show),
         overview=plain_text(show.get("summary")), genres=[g for g in show.get("genres") or [] if isinstance(g, str)],
         network=_network(show), runtime=_int(show.get("runtime")) or _int(show.get("averageRuntime")),
         status=_status(show), ratings=ratings,
         extra={"url": show["url"]} if isinstance(show.get("url"), str) else {})
+
+
+def _air_day(ep: Dict[str, Any]) -> Optional[str]:
+    """The day an episode airs where the household is: from `airstamp` (the moment) when TVmaze gives one, else
+    `airdate` (the network's own date, which can be a day ahead of the household's)."""
+    return local_day(ep.get("airstamp"), clock.tz()) or iso_date(ep.get("airdate"))
 
 
 def parse_episodes(raw: Any) -> List[Episode]:
@@ -90,7 +102,8 @@ def parse_episodes(raw: Any) -> List[Episode]:
         if season is None or number is None:
             continue
         out.append(Episode(season=season, number=number, title=ep.get("name") or None,
-                           air_date=(ep.get("airdate") or None), ids=normal_ids({NAME: ep.get("id")})))
+                           air_date=_air_day(ep), air_at=utc_instant(ep.get("airstamp")),
+                           ids=normal_ids({NAME: ep.get("id")})))
     out.sort(key=lambda e: (e.season, e.number))
     return out
 
@@ -101,8 +114,8 @@ def next_episode(show: Dict[str, Any]) -> Optional[ScheduledEpisode]:
     ids = show_ids(show)
     if not isinstance(ep, dict) or NAME not in ids:
         return None
-    season, number, airdate = _int(ep.get("season")), _int(ep.get("number")), ep.get("airdate")
+    season, number, airdate = _int(ep.get("season")), _int(ep.get("number")), _air_day(ep)
     if season is None or number is None or not airdate:
         return None
     return ScheduledEpisode(media_type=media_type_of(show), ids={NAME: ids[NAME]}, season=season, number=number,
-                            air_date=airdate, title=ep.get("name") or None)
+                            air_date=airdate, title=ep.get("name") or None, air_at=utc_instant(ep.get("airstamp")))

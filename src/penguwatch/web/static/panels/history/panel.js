@@ -5,7 +5,7 @@
 import { api } from "../../js/api.js";
 import { onTabActivated } from "../../js/tabs.js";
 import { PLACEHOLDER_POSTER, esc, icon, setWidths } from "../../js/util.js";
-import { barList, columnChart, fmt, table } from "./charts.js";
+import { barList, columnChart, fmt, table } from "../../js/charts.js";
 
 const STORE = "history-days";
 const PERIODS = [7, 30, 365];

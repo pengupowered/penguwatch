@@ -50,6 +50,9 @@ The returned `Component` has a `name` and two optional parts:
    changes and pulls what changed. Its `stop` makes one last attempt (10 s at most) to deliver the outbox, which has
    to happen while the drivers are still open: it stops before the drivers component's `stop` because it is later in
    the list.
+   It also spawns the air-time waker (`sync/airwaker.py`): it sleeps until the next episode airs (at most 6 hours),
+   recounts the titles that came due from the stored episode lists (no network), and sleeps again; a committed
+   recount wakes it early to look at the next air times.
 7. **notifications** (`notify_component.py`). Optional. Puts the notifier on the container and spawns the daily digest worker, which
    reads the digest address, kind and hour from the settings each pass (a save on the Settings tab takes effect at once).
 8. **webhooks** (`webhooks_component.py`). Optional. Reads the webhooks from the settings (their addresses and stored secrets come from `secrets.json`) and resolves each secret (an
@@ -109,6 +112,9 @@ Outside the drivers everything speaks the **neutral model** of `drivers/base.py`
 one per provider (`title_ids`; `{"simkl": 1, "imdb": "tt…", "tmdb": 2}`), an episode by season and number, a local
 change is a `SyncOp` (watched, unwatched, status, rate, unrate, remove). Each driver keeps its state in app_state under
 `driver.<name>.*`. Nothing outside a driver's package names its service or imports it (tests/test_driver_layer.py).
+How the neutral model is written down for the library (a library entry as a `Show`, a title's built-in ratings as
+their columns, episode codes such as `S01E02`) is in `neutral/`, which drivers and engine both import; a driver never
+imports the engine (`sync/`) or the database (`db/`) (tests/test_import_direction.py).
 
 The **sync engine** (`sync/`) is generic and runs on the library driver:
 
@@ -120,8 +126,10 @@ The **sync engine** (`sync/`) is generic and runs on the library driver:
   applies or stages them (review mode), never overwrites a title with unsent changes, removes what left the library,
   and stores the new cursor only once everything was applied.
 - `actions.py`: the local edits (episodes, seasons, status, rating) that queue operations.
-- `enrich.py`: details, episode lists and sequels from the catalogue chain, with a back-off per title; the schedule.
-- `titles.py`: neutral titles turned into what the library stores.
+- `enrich.py`: the facade (`EnrichMixin`) of the upkeep from the catalogue chain, with a back-off per title; its parts are
+  `details.py` (details), `episode_lists.py` (which lists are due, a pure rule, and fetching them), `schedule.py` (the
+  upcoming schedule) and `flags.py` (the small `app_state` blobs they keep).
+- `titles.py`: a catalogue's details merged into a stored title (the columns enrichment changes).
 - `worker.py`: the background loop (the driver's pull intervals; its `maintain()` renews a login ahead of expiry).
 
 **The local driver.** `drivers/local/` is a library driver with `remote = False`: no account sits behind the library, so
@@ -135,7 +143,7 @@ again ([Drivers](drivers.md#switching-the-library-driver)).
 `shows`) keeps its value in that column. A source without one (TVmaze's) and every custom source keep theirs in
 `title_ratings`: a row per title and source, with the value, its votes and a link to the title's page. A driver's
 column-less source is built in: it is listed read-only (`/api/rating-sources`), only its driver fills it
-(`store_ratings` in `sync/enrich.py`, when a title's details are fetched), and it exists while a configured driver
+(`store_ratings` in `sync/details.py`, when a title's details are fetched), and it exists while a configured driver
 declares it (`stored_builtin_specs`). Values travel from a driver on `Title.ratings`
 ([Drivers](drivers.md#built-in-rating-sources)).
 

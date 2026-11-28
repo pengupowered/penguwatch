@@ -55,9 +55,10 @@ style property from the script (`el.style.width`); never a `style` attribute.
 A tab is one folder, `static/panels/<id>/`; no shared file names it. Files:
 
 - `panel.json`: `{"order": 10, "title": "Up Next", "short": "Up Next", "icon": "queue", "route": "upnext",
-  "key": "u", "bar": true}`. `order` places it in the tab bar, `short` is its label on a phone, `icon` a sprite name,
-  `route` its address (`#/upnext`), `key` the "g then key" shortcut, `bar` puts it on the phone's bottom bar (the
-  other tabs are in the More sheet).
+  "key": "u"}`. `order` places it in the tab bar, `short` is its label on a phone, `icon` a sprite name,
+  `route` its address (`#/upnext`), `key` the "g then key" shortcut. Which tabs are on the phone's bottom bar is the
+  setting **Phone tab bar** (`display.phone_tabs`, Settings > Display), not a manifest field: the server writes the
+  place of each chosen tab as `data-bar="<place>"` and the bar orders by it; the other tabs are in the More sheet.
 - `panel.html`: exactly one `<section id="<id>-tab" class="tab-pane" data-panel="<id>" role="tabpanel"
   aria-labelledby="tab-<id>">`, starting with a `.page-h` title row and holding `.panel` cards. It is a Jinja
   template (the page's context: `household`, the members as `household.members` of `{id, name}` and `household.shared`
@@ -99,6 +100,31 @@ And by the design itself: a status is always an icon, a word and a colour (`.bad
 `st-warn`, `st-crit`, `st-busy`, `st-unknown`); one primary button per view, the others outline or quiet; one panel
 style (`.panel` with `.panel-h` and `.panel-b`); tabular numbers wherever digits line up; the system font and the
 type scale from the tokens.
+
+A title that is not out yet (`is_released` false) shows the `not-out` badge (`.badge.quiet.st-busy`, the look of the Tidy tab's
+"Premieres"): "Out 1 Oct 2027", or "Not out yet" without a date (`notOutBadge` in `js/util.js`, on Library cards, the details
+dialog, Up Next and Discover). Its rating badges stay, with the class `rating-unreleased` (italics and a dashed outline in
+the border token; no new colour, so the themes' contrast checks still hold). A rating badge reads "IMDb", or "MAL" /
+"SIMKL" when `imdb_rating_source` says the number stands in for IMDb's (`ratingBadges`).
+
+Air times: `js/util.js` has the one helper set for them (`fmtAirTime`, `fmtAirWhen`, `householdDay`, `hasAired`). They show
+the moment in the household's zone (the page's `penguwatch-timezone` meta, from `server.timezone`) in the browser's own
+time format, so a phone abroad still shows the household's time. Up Next, the details dialog and the Air Schedule use them.
+
+## Client copies of server rules
+
+Two rules exist twice on purpose, because the page has no build step and must answer without a round trip. They are the
+only copies; do not add a third.
+
+- **Has an episode aired** (`hasAired` in `js/util.js`): the instant when there is one, else the date. The server's rule is
+  `release.episode_aired`. `tests/data/aired_rule_cases.json` is a table of cases that both must answer alike:
+  `tests/test_aired_rule_cases.py` runs it against the server, `tests/ui/steps/upnext.mjs` against the page in a browser.
+- **The library's filters** (`matchesFilters` in `panels/watchlist/panel.js`): decides whether a title just edited still
+  belongs in the list on screen without asking the server again. The server's filters are `GET /api/shows`
+  (`api/shows.py`, `db/shows.py`); a change to a filter changes both.
+
+The charts of Insights and History are one builder, `js/charts.js` (`columnChart`, `barList`, `table`), with a
+look per page (`HISTORY_LOOK`, `INSIGHTS_LOOK`: margins, bar proportions, class prefixes).
 
 ## Checking in a browser
 

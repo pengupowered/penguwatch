@@ -14,6 +14,7 @@ knows they were never on it and does not remove them."""
 
 from typing import Any, AsyncIterator, ClassVar, FrozenSet, Hashable, List, Mapping, Optional, Sequence, Tuple
 
+from penguwatch.drivers.sync_options import SyncPacing
 from penguwatch.drivers.base import (
     LOCAL_ID, BuiltinRatingSource, Capability, ConnectStep, DriverStatus, LibraryEntry, PullBatch, PullPlan,
     SyncChange, SyncError, SyncOp,
@@ -23,17 +24,15 @@ NAME = "local"
 LOCAL_ONLY_MESSAGE = "Local only: your library, watch history and ratings are kept in PenguWatch. Nothing is sent to an account."
 
 
-class LocalLibrary:
+class LocalLibrary(SyncPacing):
     """library_sync without an account: every call that would reach one is a no-op."""
 
     name = NAME
     label = "Local"
     key_provider = LOCAL_ID
     remote = False
-    # The worker's upkeep cadence (catalogue details, episode lists, the schedule); there is nothing to pull
-    pull_interval_minutes = 30
-    idle_pull_interval_minutes = 180
-    idle_after_hours = 12
+    # The worker's upkeep cadence (catalogue details, episode lists, the schedule; there is nothing to pull) and the
+    # pace are SyncPacing's defaults: it has no options of its own
 
     def is_connected(self) -> bool:
         return True

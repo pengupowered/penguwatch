@@ -522,7 +522,7 @@ async def test_a_refresh_with_a_changed_rating_updates_it_without_a_rating_event
     newer = copy.deepcopy(load("show_44933.json"))
     newer["rating"]["average"] = 8.4
     no_network.get(f"{BASE_URL}/shows/44933").respond(json=newer)
-    await chain.repository.update_show_fields(a, {"network": None})  # makes it due again
+    await chain.repository.update_show_fields(a, {"network": None, "enriched_at": "2020-01-01T00:00:00+00:00"})  # due again
     await chain.sync.enrich_titles([a], pace=False)
     assert (await chain.repository.get_title_ratings(a))["tvmaze"].value == 8.4
     assert not [e for e in events if "rating" in e[0]]
@@ -629,3 +629,14 @@ async def test_search_lists_an_exact_match_far_down_first(service, no_network):
     no_network.get(f"{BASE_URL}/search/shows").respond(json=hits)
     found = await service.catalog.search("Severance", ["show"])
     assert found[0].ids["tvmaze"] == 44933 and len(found) == 25
+
+
+def test_plain_text_is_linear_on_hostile_summaries():
+    """S8: `<[^>]+>` was quadratic on a long run of `<` or `<a` with no `>` (80,000 `<` took 3 s)."""
+    import time
+    for hostile in ("<" * 80_000, "<a" * 40_000, "<p>" + "<" * 1_000_000):
+        start = time.perf_counter()
+        mapper.plain_text(hostile)
+        assert time.perf_counter() - start < 0.2
+    assert mapper.plain_text("<p>One <b>two</b></p><p>three &amp; four</p>") == "One two three & four"
+    assert len(mapper.plain_text("word " * 100_000)) <= mapper.SUMMARY_MAX_CHARS

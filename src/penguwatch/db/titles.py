@@ -6,7 +6,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import aiosqlite
 
-from penguwatch.textsearch import build_search_text, clean_alt_titles, clean_en_title, compact, normalize
+from penguwatch.textsearch import (MIN_INITIALS, build_search_text, clean_alt_titles, clean_en_title, compact,
+                                   initials_token, normalize)
 
 # Columns whose change makes the stored search text stale.
 SEARCH_SOURCE_COLUMNS = frozenset({"title", "en_title", "alt_titles_json", "network", "genres_json"})
@@ -50,6 +51,9 @@ def search_clause(query: str) -> Tuple[str, List[str]]:
     if packed:
         sql += " OR s.search_text LIKE ? OR s.search_text LIKE ?"
         params += [f"%{spaced}%", f"%{packed}%"]
+        if len(packed) >= MIN_INITIALS and packed.isalnum():  # initials match whole, never as a part of them
+            sql += " OR s.search_text LIKE ?"
+            params.append(f"%{initials_token(packed)}%")
     return sql + ")", params
 
 
@@ -57,15 +61,21 @@ class TitlesMixin:
     async def update_show_titles(self, show_id: int, en_title: Optional[str], alt_titles: List[str]) -> None:
         """Stores what the catalogue says the title is called elsewhere. An empty list still marks the title as checked."""
         async with self.write() as db:
-            cursor = await db.execute("SELECT title FROM shows WHERE id = ?", (show_id,))
-            row = await cursor.fetchone()
-            if row is None:
-                return
-            await db.execute(
-                "UPDATE shows SET en_title = ?, alt_titles_json = ? WHERE id = ?",
-                (clean_en_title(row["title"], en_title), json.dumps(clean_alt_titles(alt_titles)), show_id),
-            )
-            await refresh_search_text(db, show_id)
+            await self._update_show_titles_tx(db, show_id, en_title, alt_titles)
+
+    @staticmethod
+    async def _update_show_titles_tx(db: aiosqlite.Connection, show_id: int, en_title: Optional[str],
+                                     alt_titles: List[str]) -> None:
+        """update_show_titles inside an open write transaction."""
+        cursor = await db.execute("SELECT title FROM shows WHERE id = ?", (show_id,))
+        row = await cursor.fetchone()
+        if row is None:
+            return
+        await db.execute(
+            "UPDATE shows SET en_title = ?, alt_titles_json = ? WHERE id = ?",
+            (clean_en_title(row["title"], en_title), json.dumps(clean_alt_titles(alt_titles)), show_id),
+        )
+        await refresh_search_text(db, show_id)
 
     async def get_unchecked_title_ids(self, providers: Iterable[str]) -> Set[int]:
         """Ids of titles with an id of one of `providers` whose alternative titles have never been fetched."""

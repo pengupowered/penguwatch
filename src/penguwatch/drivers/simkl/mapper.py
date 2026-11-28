@@ -8,13 +8,15 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from penguwatch.db.episodes import format_episode_code
+from penguwatch import clock
 from penguwatch.drivers.base import (
     Episode, LibraryEntry, RatingReading, RelatedTitle, ScheduledEpisode, Title, normal_ids,
 )
 from penguwatch.drivers.simkl.client import extract_simkl_id, fanart_url, poster_url
 from penguwatch.models import MediaType, Show, ShowStatus
-from penguwatch.sync.titles import entry_to_show, merge_title, title_names as _title_names
+from penguwatch.neutral.episodes import format_episode_code
+from penguwatch.neutral.titles import entry_to_show, title_names as _title_names
+from penguwatch.release import has_aired, iso_date, local_day, utc_instant
 
 # /sync/all-items/{type} name -> (activities block name, local media type)
 SYNC_TYPE_INFO = {
@@ -38,6 +40,20 @@ def _int(v):
         return int(v) if v not in (None, "") else None
     except (TypeError, ValueError):
         return None
+
+
+_US_DATE = re.compile(r"(\d{2})/(\d{2})/(\d{4})", re.ASCII)
+
+
+def released_on(obj: Dict[str, Any]) -> Optional[str]:
+    """When a title first came out, as YYYY-MM-DD: a movie's `released`, a series' `first_aired` (a date-time); the
+    trending files' `release_date` is MM/DD/YYYY. None when SIMKL does not say (an unannounced title)."""
+    for key in ("released", "first_aired"):
+        day = local_day(obj.get(key), clock.tz())
+        if day:
+            return day
+    m = _US_DATE.fullmatch(str(obj.get("release_date") or ""))
+    return iso_date(f"{m.group(3)}-{m.group(1)}-{m.group(2)}") if m else None
 
 
 def item_obj(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -95,28 +111,37 @@ def _parse_genres(obj: Dict[str, Any], media_type: MediaType) -> List[str]:
     return genres
 
 
-def _parse_ratings(obj: Dict[str, Any], media_type: MediaType) -> Tuple[Any, Any, Any]:
-    """(simkl_rating, imdb_rating, imdb_votes); anime without IMDb falls back to MAL, then SIMKL."""
+def _parse_ratings(obj: Dict[str, Any], media_type: MediaType) -> Tuple[Any, Any, Any, Any, Optional[str]]:
+    """(simkl_rating, simkl_votes, imdb_rating, imdb_votes, imdb_source): anime without IMDb falls back to MAL, then
+    SIMKL; `imdb_source` says which of 'imdb', 'mal' and 'simkl' the imdb_rating really is (None without one)."""
     ratings = obj.get("ratings") or {}
-    simkl_rating = imdb_rating = imdb_votes = None
+    simkl_rating = simkl_votes = imdb_rating = imdb_votes = None
     if isinstance(ratings, dict):
         if isinstance(ratings.get("simkl"), dict):
             simkl_rating = ratings["simkl"].get("rating")
+            simkl_votes = ratings["simkl"].get("votes")
         if isinstance(ratings.get("imdb"), dict):
             imdb_rating = ratings["imdb"].get("rating")
             imdb_votes = ratings["imdb"].get("votes")
+        source = "imdb"
         if media_type == MediaType.ANIME and not imdb_rating:
             if isinstance(ratings.get("mal"), dict):
                 imdb_rating = ratings["mal"].get("rating")
+                source = "mal"
             elif simkl_rating:
                 imdb_rating = simkl_rating
-    return simkl_rating, imdb_rating, imdb_votes
+                source = "simkl"
+    else:
+        source = "imdb"
+    return simkl_rating, simkl_votes, imdb_rating, imdb_votes, (source if imdb_rating else None)
 
 
 def _movie_progress(obj: Dict[str, Any], status: ShowStatus) -> Dict[str, Any]:
+    # a movie has aired once it is out: its release date is today or earlier (without one: its year is before this one)
+    out = has_aired(released_on(obj), None, _int(obj.get("year")), clock.today())
     return {
         "total_episodes": 1,
-        "aired_episodes": 1,
+        "aired_episodes": 1 if out else 0,
         "watched_episodes": 1 if status == ShowStatus.COMPLETED else 0,
         "runtime_minutes": _int(obj.get("runtime")) or 110,
         "next_to_watch": None,
@@ -130,7 +155,12 @@ def _aired_episodes(item: Dict[str, Any], obj: Dict[str, Any], total_episodes: i
         return max(0, total_episodes - item["not_aired_episodes_count"])
     if obj.get("aired_episodes") is not None:
         return obj["aired_episodes"]
-    return total_episodes
+    # SIMKL gives no count: every episode has aired only when something says the title is out (an unannounced title
+    # comes with a total and nothing else)
+    if (item.get("watched_episodes_count") or 0) > 0 or has_aired(
+            released_on(obj), None, _int(obj.get("year")), clock.today()):
+        return total_episodes
+    return 0
 
 
 def _next_to_watch(item: Dict[str, Any]) -> Optional[str]:
@@ -162,14 +192,18 @@ def parse_entry(item: Dict[str, Any], is_anime: bool = False,
     obj = item_obj(item)
     if not obj or not obj.get("title"):
         return None
-    simkl_rating, imdb_rating, imdb_votes = _parse_ratings(obj, media_type)
-    ratings: Dict[str, RatingReading] = {"simkl": RatingReading(simkl_rating),
-                                         "imdb": RatingReading(imdb_rating, imdb_votes)}
+    simkl_rating, simkl_votes, imdb_rating, imdb_votes, imdb_source = _parse_ratings(obj, media_type)
+    # an anime's MAL or SIMKL score in the IMDb source is a stand-in (a fallback): it only fills an empty column or
+    # follows an earlier stand-in, never replacing a real IMDb value (neutral.titles.ratings_columns)
+    ratings: Dict[str, RatingReading] = {"simkl": RatingReading(simkl_rating, simkl_votes),
+                                         "imdb": RatingReading(imdb_rating, imdb_votes, source=imdb_source,
+                                                               fallback=imdb_source in ("mal", "simkl"))}
     status = STATUS_MAP.get(item.get("status") or "", ShowStatus.PLANTOWATCH)
     progress = _movie_progress(obj, status) if media_type == MediaType.MOVIE else _series_progress(item, obj, media_type)
     title = Title(
         media_type=media_type.value, title=obj["title"], ids=title_ids(obj), en_title=obj.get("en_title"),
-        alt_titles=obj.get("alt_titles"), year=_int(obj.get("year")), poster=poster_url(obj.get("poster")),
+        alt_titles=obj.get("alt_titles"), year=_int(obj.get("year")), released_on=released_on(obj),
+        poster=poster_url(obj.get("poster")),
         banner=fanart_url(obj.get("fanart")), overview=obj.get("overview"), genres=_parse_genres(obj, media_type),
         network=obj.get("network"), ratings=ratings,
     )
@@ -185,7 +219,7 @@ def parse_entry(item: Dict[str, Any], is_anime: bool = False,
 
 def parse_show_item(item: Dict[str, Any], is_anime: bool = False,
                     media_type: Optional[MediaType] = None) -> Optional[Show]:
-    """The Show a library entry describes (parse_entry, then the generic sync.titles.entry_to_show)."""
+    """The Show a library entry describes (parse_entry, then the generic neutral.titles.entry_to_show)."""
     entry = parse_entry(item, is_anime=is_anime, media_type=media_type)
     return entry_to_show(entry) if entry else None
 
@@ -204,7 +238,7 @@ def extract_sequels(details: Dict[str, Any]) -> List[RelatedTitle]:
         sid = extract_simkl_id(rel)
         if sid:
             out.append(RelatedTitle(ids={"simkl": sid}, title=rel.get("en_title") or rel.get("title"),
-                                    year=rel.get("year"), poster=poster_url(rel.get("poster")),
+                                    year=_int(rel.get("year")), poster=poster_url(rel.get("poster")),
                                     kind=rel.get("anime_type")))
     return out
 
@@ -224,27 +258,22 @@ def details_title(details: Dict[str, Any], media_type: MediaType) -> Optional[Ti
     r = details.get("ratings")
     r = r if isinstance(r, dict) else {}
     if isinstance(r.get("imdb"), dict) and r["imdb"].get("rating"):
-        ratings["imdb"] = RatingReading(r["imdb"]["rating"], r["imdb"].get("votes"))
+        ratings["imdb"] = RatingReading(r["imdb"]["rating"], r["imdb"].get("votes"), source="imdb")
     if isinstance(r.get("simkl"), dict) and r["simkl"].get("rating"):
-        ratings["simkl"] = RatingReading(r["simkl"]["rating"])
+        ratings["simkl"] = RatingReading(r["simkl"]["rating"], r["simkl"].get("votes"))
     if media_type == MediaType.ANIME and "imdb" not in ratings and isinstance(r.get("mal"), dict) \
             and r["mal"].get("rating"):
-        ratings["imdb"] = RatingReading(r["mal"]["rating"], fallback=True)  # the IMDb source holds MAL for anime
+        ratings["imdb"] = RatingReading(r["mal"]["rating"], fallback=True, source="mal")  # the IMDb source holds MAL for anime
     return Title(
         media_type=media_type.value, title=details.get("title") or "", ids=raw_ids(details),
         en_title=details.get("en_title"), alt_titles=details.get("alt_titles"),
-        year=_int(details.get("year")), poster=poster_url(details.get("poster")),
+        year=_int(details.get("year")), released_on=released_on(details), poster=poster_url(details.get("poster")),
         banner=fanart_url(details.get("fanart")), overview=details.get("overview"), genres=_detail_genres(details),
         network=details.get("network"), runtime=_int(details.get("runtime")), status=details.get("status"),
         total_episodes=details.get("total_episodes"), ratings=ratings,
         related=extract_sequels(details) if media_type == MediaType.ANIME else None,
         extra={"record": details},
     )
-
-
-def merge_details(show: Show, details: Dict[str, Any]) -> Dict[str, Any]:
-    """The columns SIMKL details should change on `show` (details_title, then the generic merge)."""
-    return merge_title(show, details_title(details, show.media_type))
 
 
 def title_names(show: Show, details: Dict[str, Any]) -> Optional[Tuple[Optional[str], List[str]]]:
@@ -264,7 +293,7 @@ def parse_episodes(raw: List[Dict[str, Any]], media: str) -> List[Episode]:
         if season is None or number is None or int(season) <= 0:
             continue
         eps.append(Episode(season=int(season), number=int(number), title=ep.get("title"),
-                           air_date=(ep.get("date") or "")[:10] or None,
+                           air_date=local_day(ep.get("date"), clock.tz()), air_at=utc_instant(ep.get("date")),
                            ids=normal_ids({"simkl": (ep.get("ids") or {}).get("simkl_id")})))
     return eps
 
@@ -276,9 +305,9 @@ def _catalog_ratings(obj: Dict[str, Any]) -> Dict[str, RatingReading]:
     ratings = obj.get("ratings") or {}
     out: Dict[str, RatingReading] = {}
     if isinstance(ratings.get("imdb"), dict):
-        out["imdb"] = RatingReading(ratings["imdb"].get("rating"), ratings["imdb"].get("votes"))
+        out["imdb"] = RatingReading(ratings["imdb"].get("rating"), ratings["imdb"].get("votes"), source="imdb")
     if isinstance(ratings.get("simkl"), dict):
-        out["simkl"] = RatingReading(ratings["simkl"].get("rating"))
+        out["simkl"] = RatingReading(ratings["simkl"].get("rating"), ratings["simkl"].get("votes"))
     return out
 
 
@@ -298,7 +327,8 @@ def catalog_item(raw: Dict[str, Any], media_type: str) -> Optional[Title]:
         tmdb_id = None
     return Title(
         media_type=media_type, title=obj.get("title"), ids=normal_ids({"simkl": extract_simkl_id(obj), "tmdb": tmdb_id}),
-        year=_int(year), poster=poster_url(obj.get("poster")), overview=obj.get("overview"),
+        year=_int(year), released_on=released_on(obj), poster=poster_url(obj.get("poster")),
+        overview=obj.get("overview"),
         network=obj.get("network"), genres=obj.get("genres") or [], ratings=_catalog_ratings(obj),
         extra={"rank": raw.get("rank") or obj.get("rank"), "watchers": raw.get("watched") or obj.get("watched")},
     )
@@ -311,11 +341,11 @@ def search_title(item: Dict[str, Any]) -> Title:
     mal = (item.get("ratings") or {}).get("mal")
     if item.get("media_type") == "anime" and not (ratings.get("imdb") and ratings["imdb"].value) \
             and isinstance(mal, dict) and mal.get("rating"):
-        ratings["imdb"] = RatingReading(mal["rating"], fallback=True)  # the IMDb source holds MAL for anime
+        ratings["imdb"] = RatingReading(mal["rating"], fallback=True, source="mal")  # the IMDb source holds MAL for anime
     return Title(
         media_type=item["media_type"], title=item.get("title") or "", ids=normal_ids(item.get("ids") or {}),
         en_title=item.get("en_title") or item.get("title_en"), alt_titles=item.get("alt_titles"),
-        year=_int(item.get("year")), poster=poster_url(item.get("poster")), banner=fanart_url(item.get("fanart")),
+        year=_int(item.get("year")), released_on=released_on(item), poster=poster_url(item.get("poster")), banner=fanart_url(item.get("fanart")),
         overview=item.get("overview"), genres=_detail_genres(item), network=item.get("network"),
         runtime=_int(item.get("runtime")),
         status=item.get("status"), total_episodes=item.get("total_episodes"), ratings=ratings,
@@ -326,29 +356,39 @@ def search_title(item: Dict[str, Any]) -> Title:
 # ---------------------------------------------------------------- schedule
 
 
-def schedule_entries(airing: List[Dict[str, Any]], calendar: Dict[str, Any]) -> List[ScheduledEpisode]:
-    """Upcoming episodes from the airing lists and the user's calendar."""
+def _is_midnight(value: str) -> bool:
+    """The time of day in a calendar file's date-time is exactly 00:00:00 (in the file's own offset): SIMKL writes that
+    when it knows the day and not the time (most of the 8 % of TV entries at midnight, and every anime the airing
+    list gives no time: "date": null there, 00:00:00+09:00 in the file)."""
+    return len(value) >= 19 and value[11:19] == "00:00:00"
+
+
+def calendar_file_entries(items: Any, media: str) -> List[ScheduledEpisode]:
+    """Upcoming episodes from SIMKL's public calendar file of `media` ("tv" or "anime", data.simkl.in/calendar/*.json):
+    one entry per episode, for every title SIMKL knows. An entry with a time of day gives the moment (`air_at`, and the
+    household's day of it); one at midnight gives only the day (a TV entry: the day as written; an anime entry: the
+    household's day of its Tokyo midnight, as the airing list's real midnights always were). The same instants as
+    the airing list's for the episodes both have (checked on the 2026-11-26 samples: 9 of 9)."""
     entries: List[ScheduledEpisode] = []
-    for item in airing:
-        sid = extract_simkl_id(item)
-        ep = item.get("episode") or {}
-        if sid and item.get("date"):
-            entries.append(ScheduledEpisode(media_type=None, ids={"simkl": sid}, season=ep.get("season") or 1,
-                                            number=ep.get("episode") or 1, title=ep.get("title"),
-                                            air_date=item["date"][:10]))
-    for day_obj in (calendar.get("new_episodes") or {}).values():
-        if not isinstance(day_obj, dict):
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, dict):
             continue
-        air = None
-        if day_obj.get("day_ts"):
-            try:
-                air = datetime.fromtimestamp(day_obj["day_ts"], timezone.utc).date().isoformat()
-            except Exception:
-                air = None
-        for item in (day_obj.get("items") or {}).get("all", []):
-            sid = extract_simkl_id(item)
-            if sid and air:
-                entries.append(ScheduledEpisode(media_type=None, ids={"simkl": sid}, season=item.get("season") or 1,
-                                                number=item.get("episode") or 1, title=item.get("title"),
-                                                air_date=air))
+        sid = extract_simkl_id(item)
+        ep = item.get("episode") if isinstance(item.get("episode"), dict) else {}
+        value = item.get("date")
+        if not sid or not isinstance(value, str) or ep.get("episode") is None:
+            continue
+        try:
+            number, season = int(ep["episode"]), int(ep.get("season") or 1)
+        except (TypeError, ValueError):
+            continue
+        placeholder = _is_midnight(value)
+        if placeholder and media == "tv":
+            day = iso_date(value[:10])
+        else:
+            day = local_day(value, clock.tz())
+        if not day:
+            continue
+        entries.append(ScheduledEpisode(media_type=None, ids={"simkl": sid}, season=season, number=number,
+                                        title=None, air_date=day, air_at=None if placeholder else utc_instant(value)))
     return entries

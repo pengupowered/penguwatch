@@ -63,4 +63,39 @@ export const steps = [
       await page.setRequestInterception(false);
     }
   }],
+
+  ["Searching SNL lists Saturday Night Live first, then the titles that start with SNL (the answer is stubbed in the order the server gives it, at 1440 and 390 px)", async ({ click, eq, goTab, layoutSettled, ok, page, phone, until }) => {
+    const item = (title, year, id) => ({ ids: { simkl: id }, media_type: "show", title, year, poster: null, overview: null, network: null, genres: [], status: null, ratings: {}, service_id: null, service_name: "Unknown", in_library: false });
+    const answer = [item("Saturday Night Live", 1975, 5767), item("SNL50: Beyond Saturday Night", 2025, 1), item("SNL Poland", 2022, 2)];
+    let asked = "";
+    await page.setRequestInterception(true);
+    const stub = (req) => {
+      if (/\/api\/catalog\/search\?/.test(req.url())) {
+        asked = new URL(req.url()).searchParams.get("q");
+        req.respond({ status: 200, contentType: "application/json", body: JSON.stringify(answer) });
+      } else req.continue();
+    };
+    page.on("request", stub);
+    const check = async (what) => {
+      await goTab("upnext");
+      await click("#btn-header-add");
+      await until(() => document.getElementById("add-show-modal").classList.contains("active"));
+      await page.$eval("#catalog-search-input", (i) => { i.value = ""; });
+      await page.type("#catalog-search-input", "SNL");
+      await page.keyboard.press("Enter");
+      await until(() => document.querySelectorAll("#catalog-search-results .search-item").length === 3);
+      eq(`${what}: what was asked`, asked, "SNL");
+      const titles = await page.$$eval("#catalog-search-results .search-item .search-item-title", (e) => e.map((x) => x.textContent.replace(/\s+/g, " ").trim()));
+      ok(`${what}: Saturday Night Live is first (${titles[0]})`, /^(TV show )?Saturday Night Live \(1975\)/.test(titles[0]));
+      await click("#btn-close-add-modal");
+      await until(() => !document.getElementById("add-show-modal").classList.contains("active"));
+    };
+    try {
+      await check("1440 px");
+      await phone(async () => { await layoutSettled(); await check("390 px"); });
+    } finally {
+      page.off("request", stub);
+      await page.setRequestInterception(false);
+    }
+  }],
 ];

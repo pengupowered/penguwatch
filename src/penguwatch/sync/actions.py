@@ -3,19 +3,19 @@
 from typing import Dict, Any, Optional, List, Tuple, Iterable
 
 from penguwatch import clock
-from penguwatch.db.episodes import format_episode_code, parse_episode_code
+from penguwatch.neutral.episodes import format_episode_code, parse_episode_code
+from penguwatch.release import episode_aired, instant_stamp
 from penguwatch.models import Show, ShowStatus, MediaType
 from penguwatch.sync import ops as sync_ops
-from penguwatch.sync.enrich import _iso, _utcnow
 
 
 class ActionsMixin:
     # ------------------------------------------------------------------ local edits (+ push)
 
     async def _ordered_aired(self, show_id: int):
-        today = clock.today().isoformat()
+        now_at, today = instant_stamp(clock.utc_now()), clock.today().isoformat()
         eps = [e for e in await self.repository.get_episodes(show_id) if e.season > 0]
-        return [e for e in eps if (e.air_date and e.air_date[:10] <= today) or e.is_watched]
+        return [e for e in eps if episode_aired(e.air_at, e.air_date, now_at, today) or e.is_watched]
 
     async def set_episodes_watched(self, show_id: int, keys: Iterable[Tuple[int, int]], watched: bool) -> Optional[Show]:
         """Marks specific episodes watched/unwatched locally and queues the exact change for the library."""
@@ -25,7 +25,7 @@ class ActionsMixin:
         keys = sorted(set((int(s), int(n)) for s, n in keys))
         if not keys:
             return show
-        now = _iso(_utcnow())
+        now = clock.iso(clock.utc_now())
         await self.repository.set_episodes_watched(show_id, keys, watched, watched_at=now)
         if show.episodes_synced_at:
             updated = await self.repository.recompute_progress_from_episodes(show_id)
@@ -59,7 +59,7 @@ class ActionsMixin:
             return None
         if show.media_type == MediaType.MOVIE:
             return await self.mark_movie_watched(show_id, True)
-        if await self.ensure_episode_list(show):
+        if await self.ensure_episode_list(show, stored_will_do=True):
             show = await self.repository.get_show_by_id(show_id)
             target = parse_episode_code(show.next_to_watch)
             aired = await self._ordered_aired(show_id)
@@ -85,7 +85,7 @@ class ActionsMixin:
             return None
         if show.media_type == MediaType.MOVIE:
             return await self.mark_movie_watched(show_id, False)
-        if await self.ensure_episode_list(show):
+        if await self.ensure_episode_list(show, stored_will_do=True):
             watched = [e for e in await self.repository.get_episodes(show_id) if e.is_watched and e.season > 0]
             if not watched:
                 return show
@@ -101,7 +101,7 @@ class ActionsMixin:
         if show.media_type == MediaType.MOVIE:
             return await self.mark_movie_watched(show_id, count > 0)
         count = max(0, count)
-        if await self.ensure_episode_list(show):
+        if await self.ensure_episode_list(show, stored_will_do=True):
             aired = await self._ordered_aired(show_id)
             count = min(count, len(aired))
             target = {(e.season, e.number) for e in aired[:count]}
@@ -143,7 +143,7 @@ class ActionsMixin:
         if not show or delta == 0:
             return show
         if show.media_type != MediaType.MOVIE:
-            await self.ensure_episode_list(show)
+            await self.ensure_episode_list(show, stored_will_do=True)
             show = await self.repository.get_show_by_id(show_id)
         bounds = await self.season_boundaries(show)
         w = show.watched_episodes
@@ -160,7 +160,7 @@ class ActionsMixin:
         show = await self.repository.get_show_by_id(show_id)
         if not show:
             return None
-        await self.ensure_episode_list(show)
+        await self.ensure_episode_list(show, stored_will_do=True)
         keys = [(e.season, e.number) for e in await self._ordered_aired(show_id) if e.season == season]
         return await self.set_episodes_watched(show_id, keys, watched)
 
@@ -168,7 +168,7 @@ class ActionsMixin:
         show = await self.repository.get_show_by_id(show_id)
         if not show:
             return None
-        now = _iso(_utcnow())
+        now = clock.iso(clock.utc_now())
         status = ShowStatus.COMPLETED if watched else ShowStatus.PLANTOWATCH
         await self.repository.update_show_fields(show_id, {
             "watched_episodes": 1 if watched else 0, "status": status.value,

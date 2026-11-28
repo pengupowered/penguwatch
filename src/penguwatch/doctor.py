@@ -101,6 +101,7 @@ def read_settings_state(db: Path) -> Optional[Dict[str, Any]]:
     {"initialized", "revision", "imported_at", "values"}; None when there is no database or it cannot be read."""
     if not db.is_file():
         return None
+    # Direct SQL on purpose (D12): the doctor runs offline and read-only, with no repository or running app.
     mode = "mode=ro" if db.with_name(db.name + "-wal").exists() else "mode=ro&immutable=1"
     try:
         con = sqlite3.connect(f"file:{quote(str(db.resolve()))}?{mode}", uri=True, timeout=5)

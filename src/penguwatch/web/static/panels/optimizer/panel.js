@@ -2,7 +2,7 @@
 // ("plan" on the bus) and the planner (state.optimizerPlan).
 import { api, showLoadError, showLoading } from "../../js/api.js";
 import { emit, on } from "../../js/bus.js";
-import { registerLoader } from "../../js/data.js";
+import { registerLateLoader } from "../../js/data.js";
 import { registerAction } from "../../js/dispatch.js";
 import { state } from "../../js/state.js";
 import { onTabActivated } from "../../js/tabs.js";
@@ -293,7 +293,7 @@ function renderOptimizerPlan(plan) {
 
 registerAction("view-service", (el) => viewServiceInWatchlist(el.dataset.service));
 onTabActivated(TAB, () => fetchOptimizerPlan());
-registerLoader(fetchOptimizerPlan);
+registerLateLoader(fetchOptimizerPlan, TAB);
 on("stats", renderStats);
 on("changed-later", fetchOptimizerPlan);
 on("subscriptions-changed", fetchOptimizerPlan);

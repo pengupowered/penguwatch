@@ -1,7 +1,6 @@
 """SIMKL token renewal: single-flight refresh, proactive renewal, and the persisted auth state."""
 
 import asyncio
-import inspect
 import logging
 import time
 from contextlib import asynccontextmanager
@@ -13,11 +12,9 @@ from httpx import ASGITransport, AsyncClient
 
 from tests.test_two_way_sync import mock_reads
 from penguwatch.db.repository import DatabaseRepository
-from penguwatch.models import ServiceConfig
 from penguwatch.main import app, sync_worker, worker_step
 from penguwatch.drivers.simkl import auth as auth_state
 from penguwatch.drivers.simkl.client import SIMKL_BASE_URL, SimklAuthError, SimklClient
-from tests.simkl_helpers import simkl_engine
 from penguwatch.drivers.base import SyncOp
 
 TOKEN_URL = f"{SIMKL_BASE_URL}/oauth2/token"
@@ -36,17 +33,10 @@ def wire(client: SimklClient, repo: DatabaseRepository) -> None:
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "renew.db"))
-    await repo.initialize([ServiceConfig(id="apple_tv", name="Apple TV+", monthly_cost=9.99, aliases=["Apple TV+"])])
-    client = SimklClient("cid", "tok")
-    client.retry_base_delay = 0
+async def env(make_sync_env):
+    repo, client, sync = await make_sync_env("renew.db", review_mode="off")
     wire(client, repo)
-    sync = simkl_engine(client, repo)
-    await repo.set_state("sync_review_mode", "off")
-    yield repo, client, sync
-    await client.aclose()
-    await repo.close()
+    return repo, client, sync
 
 
 @pytest.mark.asyncio
@@ -264,11 +254,56 @@ async def test_disconnect_clears_auth_keys(container):
     assert c.drivers.get("simkl").client.token_expires_at is None
 
 
-def test_worker_calls_renew_if_due():
-    """The worker runs the library driver's housekeeping before each step; SIMKL's is renewing the login."""
-    from penguwatch.drivers.simkl.service import SimklLibrary
-    assert "library.maintain()" in inspect.getsource(sync_worker)
-    assert "renew_if_due" in inspect.getsource(SimklLibrary.maintain)
+def _worker_engine(library, order):
+    """Just enough engine for one round of sync_worker: a connected library, an event to wait on, a repository."""
+    import types
+
+    class Repo:
+        async def delete_states_before(self, prefix, cutoff):
+            return 0
+
+    return types.SimpleNamespace(library=library, repository=Repo(), kick=asyncio.Event())
+
+
+async def test_worker_runs_the_librarys_maintenance_before_each_step(monkeypatch):
+    """The worker runs the library driver's housekeeping (SIMKL's is renewing the login) before the step."""
+    import types
+    from penguwatch.sync import worker as worker_module
+    order = []
+
+    async def maintain():
+        order.append("maintain")
+        return "renewed"
+
+    library = types.SimpleNamespace(label="Fake", remote=True, pull_interval_minutes=60, idle_pull_interval_minutes=60,
+                                    is_connected=lambda: True, maintain=maintain)
+
+    async def step(engine, pull_due):
+        order.append("step")
+        raise asyncio.CancelledError  # the worker stops cleanly after its first round
+
+    real_sleep = asyncio.sleep
+
+    async def no_wait(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(worker_module, "worker_step", step)
+    monkeypatch.setattr(worker_module.asyncio, "sleep", no_wait)  # the worker's start-up pause
+    await asyncio.wait_for(worker_module.sync_worker(_worker_engine(library, order)), timeout=10)
+    assert order == ["maintain", "step"]
+
+
+async def test_the_simkl_librarys_maintenance_renews_the_login_if_due(env, monkeypatch):
+    _, client, sync = env
+    calls = []
+
+    async def renew_if_due():
+        calls.append("renew")
+        return "renewed"
+
+    monkeypatch.setattr(client, "renew_if_due", renew_if_due)
+    assert await sync.library.maintain() == "renewed"
+    assert calls == ["renew"]
 
 
 @pytest.mark.asyncio
@@ -1017,8 +1052,31 @@ async def test_a_failed_sync_counts_as_the_probe(env):
     assert await sync.reconnect_gate() == "paused"  # no second attempt straight after the one that just failed
 
 
-def test_worker_loop_uses_worker_step():
-    assert "worker_step" in inspect.getsource(sync_worker)
+async def test_worker_loop_does_its_round_with_worker_step(monkeypatch):
+    import types
+    from penguwatch.sync import worker as worker_module
+    seen = []
+
+    async def maintain():
+        return None
+
+    library = types.SimpleNamespace(label="Fake", remote=True, pull_interval_minutes=60, idle_pull_interval_minutes=60,
+                                    is_connected=lambda: True, maintain=maintain)
+    engine = _worker_engine(library, [])
+
+    async def step(eng, pull_due):
+        seen.append((eng, pull_due))
+        raise asyncio.CancelledError
+
+    real_sleep = asyncio.sleep
+
+    async def no_wait(_seconds):
+        await real_sleep(0)
+
+    monkeypatch.setattr(worker_module, "worker_step", step)
+    monkeypatch.setattr(worker_module.asyncio, "sleep", no_wait)
+    await asyncio.wait_for(worker_module.sync_worker(engine), timeout=10)
+    assert seen == [(engine, True)]  # the first round pulls
 
 
 # --- review nits: probe reaches SIMKL, rejection note vs new login, save ordering -----------------------------------

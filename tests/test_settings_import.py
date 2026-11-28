@@ -11,7 +11,6 @@ import pytest
 import yaml
 
 from penguwatch.config import AppConfig, load_config
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.db.services import same_refreshable
 from penguwatch.drivers.base import state_key
 from penguwatch.models import ServiceConfig
@@ -76,11 +75,8 @@ def clean_env(monkeypatch):
 
 
 @pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "data" / "penguwatch.db"))
-    await r.initialize()
-    yield r
-    await r.close()
+async def repo(make_repo):
+    return await make_repo("data/penguwatch.db")
 
 
 async def run(repo, tmp_path, raw, config_path="config.yaml", config=None) -> SettingsManager:

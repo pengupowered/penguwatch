@@ -54,6 +54,9 @@ body.modal-open { overflow: hidden; }
   display: inline-flex; align-items: baseline; gap: 4px; padding: 2px 7px; border-radius: var(--r-pill); white-space: nowrap;
   font-size: var(--fs-xs); font-weight: var(--fw-semi); font-variant-numeric: tabular-nums; color: var(--ink-1); background: var(--surface-3);
 }
+/* A title that is not out yet keeps its ratings, set apart by a dashed outline and italics (the text and background
+   colours are the ones any rating has, so the contrast is the one the themes already check) */
+.rating-unreleased { font-style: italic; border: 1px dashed var(--line-strong); }
 .rating svg.i { width: 11px; height: 11px; align-self: center; }
 .rating b { font-size: 10px; letter-spacing: .04em; color: var(--ink-3); font-weight: var(--fw-bold); }
 .service-tag { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 2px 8px; border-radius: var(--r-pill); font-size: var(--fs-xs); font-weight: var(--fw-semi); color: var(--ink-2); background: var(--surface-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

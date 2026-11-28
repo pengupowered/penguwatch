@@ -25,6 +25,7 @@ _CORE_OLD_DEFAULTS: Dict[str, Any] = {
     "display.theme": "default",
     # no theme had an effect then: "on" changes nothing for a browser that has none to run
     "display.effects": True,
+    "display.phone_tabs": ["upnext", "optimizer", "library"],  # the bottom bar was fixed to these three (0.x panel.json)
     "server.timezone": "",
     "mcp.enabled": False,
     "display.grafana_url": "",              # EnvOverrides.grafana_url default

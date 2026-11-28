@@ -6,6 +6,8 @@
 .search-input-wrapper > svg.i { position: absolute; left: 10px; color: var(--ink-3); pointer-events: none; }
 .search-input-wrapper .input { padding-left: 34px; height: 34px; }
 .toggle-chip { white-space: nowrap; }
+/* "46 of 64" on a status chip while "Hide not out yet" hides some of its titles: the chip's own colour, so it reads in every theme */
+.status-filters .tab-n { margin-left: var(--sp-2); font-weight: normal; font-size: var(--fs-xs); font-variant-numeric: tabular-nums; }
 
 /* ---------- Poster cards ---------- */
 .shows-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr)); gap: var(--sp-4); }
@@ -131,3 +133,5 @@
   .minrating select.input { flex: 1 1 auto; min-width: 0; }
   .minrating input.input { flex: 0 1 7.5em; min-width: 0; }
 }
+
+.on-image-ratings .rating-unreleased { border-style: dashed; }

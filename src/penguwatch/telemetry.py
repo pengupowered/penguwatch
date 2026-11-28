@@ -40,9 +40,10 @@ from opentelemetry._logs import LogRecord, SeverityNumber
 from opentelemetry.metrics import CallbackOptions, Observation
 from opentelemetry.trace import SpanKind, StatusCode
 
-from penguwatch import __version__
+from penguwatch import __version__, memory
 from penguwatch.observability import metrics as local_metrics
 from penguwatch.observability import normalize_upstream_path, redact, request_id_var
+from penguwatch.sync.summary import age_seconds, sync_facts
 
 log = logging.getLogger("penguwatch.telemetry")
 
@@ -91,6 +92,9 @@ NOTIFICATIONS = meter.create_counter(
     "penguwatch.notifications", unit="{notification}", description="Notifications by outcome (sent or failed)")
 WEBHOOK_DELIVERIES = meter.create_counter(
     "penguwatch.webhook.deliveries", unit="{delivery}", description="Event webhook deliveries by outcome (delivered, failed or dropped)")
+MCP_CALLS = meter.create_counter(
+    "penguwatch.mcp.calls", unit="{call}",
+    description="MCP tool calls (POST /mcp) by tool (a fixed tool name, or unknown) and outcome (ok or error)")
 SLOW_IN_BROWSER = meter.create_counter(
     "penguwatch.client.slow_requests", unit="{request}",
     description="API requests the page found slow (>= 2 s in the browser), by outcome")
@@ -161,6 +165,16 @@ def _rss(options: CallbackOptions) -> List[Observation]:
     return []
 
 
+def _container_used(options: CallbackOptions) -> List[Observation]:
+    mem = memory.read()
+    return [Observation(mem["used_bytes"])] if mem["source"] == "cgroup" else []
+
+
+def _container_limit(options: CallbackOptions) -> List[Observation]:
+    limit = memory.read()["limit_bytes"]
+    return [Observation(limit)] if limit else []   # no cap: no observation
+
+
 def _cpu(options: CallbackOptions) -> List[Observation]:
     return [Observation(time.process_time())]
 
@@ -177,6 +191,12 @@ meter.create_observable_gauge(
 meter.create_observable_gauge(
     "penguwatch.process.memory", [_rss], unit="By", description="Resident memory of the process")
 meter.create_observable_gauge(
+    "penguwatch.container.memory.used", [_container_used], unit="By",
+    description="Memory the container uses: cgroup memory.current minus inactive file cache (absent outside a container)")
+meter.create_observable_gauge(
+    "penguwatch.container.memory.limit", [_container_limit], unit="By",
+    description="The container's memory cap (absent: no cap, or not in a container)")
+meter.create_observable_gauge(
     "penguwatch.process.start_time", [lambda options: [Observation(local_metrics.started_at)]], unit="s",
     description="Unix time the process started (a change = a restart)")
 meter.create_observable_counter(
@@ -188,11 +208,10 @@ meter.create_observable_counter(
 async def collect_state(container: Any) -> Dict[str, List[Tuple[float, Dict[str, str]]]]:
     """The gauge values, read from the database and the app state: the same facts /metrics shows."""
     from penguwatch import activity
-    from penguwatch.api.system import _age_seconds, _sync_facts
 
     repo = container.repository
     snap = await repo.get_system_snapshot()
-    facts = await _sync_facts(container)
+    facts = await sync_facts(container.sync)
     driver = {"driver": facts["driver"] or ""}
     reconnect = bool(container.sync and await container.sync.library.needs_reconnect())
     ob = snap["outbox"]
@@ -210,8 +229,8 @@ async def collect_state(container: Any) -> Dict[str, List[Tuple[float, Dict[str,
         "idle": [(1 if activity.tracker.is_idle() else 0, {})],
     }
     if ob["oldest"]:
-        values["outbox_age"] = [(_age_seconds(ob["oldest"].replace(" ", "T") + "Z"), {})]
-    age = _age_seconds(facts["last_sync"])
+        values["outbox_age"] = [(age_seconds(ob["oldest"].replace(" ", "T") + "Z"), {})]
+    age = age_seconds(facts["last_sync"])
     if age >= 0:
         values["last_sync_age"] = [(age, driver)]
     return values
@@ -269,6 +288,25 @@ def observe_upstream(service: str, path: str, status: int, seconds: float) -> No
     endpoint = normalize_upstream_path(path)
     UPSTREAM_REQUESTS.add(1, {"service": service, "endpoint": endpoint, "status": str(status)})
     UPSTREAM_DURATION.record(seconds, {"service": service, "endpoint": endpoint})
+
+
+def reply_too_large(error) -> None:
+    """A client refused a reply as over its limit (a guard.TooLargeReply): kept for the System tab, and logged."""
+    log.warning(
+        f"{error.service} reply over the limit ({error.group}): {error.what} is over {error.limit_bytes} bytes")
+    local_metrics.record_too_large(error.key, {
+        "at": time.time(), "service": error.service, "group": error.group, "what": error.what,
+        "limit_bytes": error.limit_bytes, "setting": error.setting, "setting_label": error.setting_label,
+        "title": None, "show_id": None})
+
+
+def reply_fine(key: str) -> None:
+    """A call that was over its limit before has succeeded."""
+    local_metrics.clear_too_large(key)
+
+
+def annotate_too_large(key: str, **fields: Any) -> None:
+    local_metrics.annotate_too_large(key, **fields)
 
 
 def record_sync_run(trigger: str, started_at: float, result: Dict[str, Any]) -> None:

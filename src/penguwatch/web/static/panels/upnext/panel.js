@@ -7,8 +7,8 @@ import { syncsTo } from "../../js/drivers.js";
 import { state } from "../../js/state.js";
 import { onTabActivated } from "../../js/tabs.js";
 import {
-  HOUSEHOLD, PLACEHOLDER_POSTER, displayTitle, esc, householdShared, householdText, icon, setWidths, sharedLabel, showToast, statusOptionsFor,
-  subtitleHtml,
+  HOUSEHOLD, PLACEHOLDER_POSTER, displayTitle, esc, fmtAirWhen, hasAired, householdDay, householdShared, householdText, icon, notOutBadge,
+  setWidths, sharedLabel, showToast, statusOptionsFor, subtitleHtml,
 } from "../../js/util.js";
 
 const TAB = "upnext-tab";
@@ -23,17 +23,17 @@ let onlyActive = false;
 let counts = {};
 let statsStale = false;
 
-const localToday = () => new Date().toLocaleDateString("en-CA");
-
 function setChip(name) {
   extra = name === "today" || name === "both" || name.startsWith("m:") ? name : "";
   onlyActive = name === "active";
   fetchUpNext();
 }
 
+// "Aired today": the next episode to watch aired on the household's day, and (when its time is known) its time has passed
 function airsToday(s) {
   const nxt = s.up_next;
-  return Boolean(nxt && s.episodes_left > 0 && nxt.air_date && String(nxt.air_date).slice(0, 10) === localToday());
+  const day = nxt && nxt.air_at ? householdDay(new Date(nxt.air_at)) : nxt && nxt.air_date ? String(nxt.air_date).slice(0, 10) : "";
+  return Boolean(nxt && s.episodes_left > 0 && day === householdDay() && hasAired(nxt.air_at, nxt.air_date));
 }
 
 const wantedBy = (s) => s.household || [];
@@ -77,7 +77,7 @@ function card(s) {
   if (nxt && !caughtUp) {
     epLine = `<span class="upnext-code num">${esc(nxt.code)}</span> <span class="upnext-ep-title">${esc(nxt.title || "")}</span>`;
   } else if (s.next_episode_air_date) {
-    epLine = `<span class="muted">Caught up. Next episode airs ${esc(s.next_episode_air_date)}</span>`;
+    epLine = `<span class="muted">Caught up. Next episode airs ${esc(fmtAirWhen(s.next_episode_air_at, s.next_episode_air_date))}</span>`;
   } else {
     epLine = `<span class="muted">Caught up</span>`;
   }
@@ -88,18 +88,18 @@ function card(s) {
   const code = esc(nxt ? nxt.code : "next episode");
   return `
       <div class="upnext-card ${caughtUp ? "caught-up" : ""}">
-        <img class="poster upnext-poster clickable" src="${esc(s.poster || PLACEHOLDER_POSTER)}" alt="" loading="lazy" data-fallback="poster" data-call="openShow" data-args='[${s.id}]' title="Details">
+        <img class="poster upnext-poster clickable" src="${esc(s.poster || PLACEHOLDER_POSTER)}" alt="" loading="lazy" data-fallback="poster" data-call="openShow" data-args='[${Number(s.id)}]' title="Details">
         <div class="upnext-info">
-          <div class="upnext-title"><a class="title-link" href="#" data-call="openShow" data-prevent="1" data-args='[${s.id}]'>${esc(displayTitle(s))}</a> ${svc}</div>
+          <div class="upnext-title"><a class="title-link" href="#" data-call="openShow" data-prevent="1" data-args='[${Number(s.id)}]'>${esc(displayTitle(s))}</a> ${svc} ${notOutBadge(s)}</div>
           ${subtitleHtml(s)}
           <div class="upnext-ep">${epLine}</div>
           <div class="progress"><i data-w="${pct}"></i></div>
           <div class="upnext-meta num">${s.watched_episodes}/${s.aired_episodes || "?"} watched · ${s.episodes_left} left${householdShared ? ` · ${esc(householdText(s.household))}` : ""}</div>
         </div>
         <div class="upnext-actions">
-          ${caughtUp ? "" : `<button class="btn outline watched-btn" data-call="markNext" data-args='[${s.id}]' title="Mark ${code} watched" aria-label="Mark ${code} watched">${icon("check")}<span class="watched-lbl">Watched</span></button>`}
-          <select class="input sm" data-call="changeShowStatus" data-on="change" data-args='[${s.id}, "$value"]' title="Status${esc(syncsTo())}" aria-label="Status of ${esc(displayTitle(s))}${esc(syncsTo())}">${statusOptionsFor(s)}</select>
-          <button class="btn sm details-btn" data-call="openShow" data-args='[${s.id}]'>${icon("info")}Details</button>
+          ${caughtUp ? "" : `<button class="btn outline watched-btn" data-call="markNext" data-args='[${Number(s.id)}]' title="Mark ${code} watched" aria-label="Mark ${code} watched">${icon("check")}<span class="watched-lbl">Watched</span></button>`}
+          <select class="input sm" data-call="changeShowStatus" data-on="change" data-args='[${Number(s.id)}, "$value"]' title="Status${esc(syncsTo())}" aria-label="Status of ${esc(displayTitle(s))}${esc(syncsTo())}">${statusOptionsFor(s)}</select>
+          <button class="btn sm details-btn" data-call="openShow" data-args='[${Number(s.id)}]'>${icon("info")}Details</button>
         </div>
       </div>`;
 }

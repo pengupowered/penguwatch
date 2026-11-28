@@ -2,16 +2,7 @@
 
 import pytest
 
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import Priority, Show, ShowStatus
-
-
-@pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "cache.db"))
-    await r.initialize([])
-    yield r
-    await r.close()
 
 
 async def _add(repo, simkl_id, title, status=ShowStatus.WATCHING, priority=Priority.MEDIUM):
@@ -90,14 +81,14 @@ async def _varied_library(repo):
                          [(a, "critics", 88, 120, "http://x", "2026-01-01"), (a, "friends", 4, None, None, "2026-01-02"),
                           (b, "friends", 90, None, None, "2026-01-02")])
     await db.commit()
-    repo._data_version += 1
+    repo.drop_derived()  # written outside write()
     return a, b, c
 
 
 @pytest.mark.asyncio
 async def test_the_unvalidated_parse_equals_the_validated_one(repo):
     await _varied_library(repo)
-    cached = await repo.derived("shows_by_id", repo._parse_all_shows)
+    cached = await repo._parse_all_shows()
     db = await repo.read_connection()
     from penguwatch.db.shows import title_ids_tx
     all_ids = await title_ids_tx(db)

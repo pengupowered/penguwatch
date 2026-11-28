@@ -8,6 +8,8 @@ from typing import Any, Optional, Tuple
 from penguwatch import activity, clock, telemetry
 from penguwatch.activity import ActivityTracker
 from penguwatch.components import Component, Context
+from penguwatch.drivers.sync_options import SYNC_INTERVAL_FIELDS
+from penguwatch.sync.airwaker import air_waker
 from penguwatch.sync.engine import SyncEngine
 
 logger = logging.getLogger("penguwatch")
@@ -19,9 +21,12 @@ NOT_CONNECTED_WAIT_S = 60.0  # nothing to push or pull without a login; connecti
 
 
 async def housekeeping(repo) -> int:
-    """The daily tidying: drops the notification markers older than NOTIFIED_KEEP_DAYS. Returns how many went."""
+    """The daily tidying: drops the notification markers older than NOTIFIED_KEEP_DAYS (returns how many went), and
+    refreshes the query planner's statistics (PRAGMA optimize, as at start-up)."""
     cutoff = (clock.utc_now() - timedelta(days=NOTIFIED_KEEP_DAYS)).isoformat()
-    return await repo.delete_states_before("notified:", cutoff)
+    pruned = await repo.delete_states_before("notified:", cutoff)
+    await repo.optimize()
+    return pruned
 
 
 async def worker_step(engine: SyncEngine, pull_due: bool) -> str:
@@ -120,11 +125,7 @@ async def sync_worker(engine: SyncEngine, interval_minutes: Optional[int] = None
             await asyncio.sleep(60)
 
 
-# library attribute <- the field of the driver's options (the options object is the one in the live config, which the
-# settings manager has already updated when the applier runs)
-INTERVAL_FIELDS = (("pull_interval_minutes", "auto_sync_interval_minutes"),
-                   ("idle_pull_interval_minutes", "idle_sync_interval_minutes"),
-                   ("idle_after_hours", "idle_after_hours"))
+INTERVAL_FIELDS = SYNC_INTERVAL_FIELDS  # library attribute <- option of the driver's options (drivers/sync_options.py)
 
 
 def apply_intervals(engine: SyncEngine, options: Any, tracker: ActivityTracker) -> None:
@@ -154,6 +155,7 @@ async def register(ctx: Context) -> Component:
         activity.tracker.on_resume = engine.kick.set
         activity.tracker.touch()
         ctx.spawn(sync_worker(engine, tracker=activity.tracker))
+        ctx.spawn(air_waker(ctx.repository))  # counts move at the minute an episode airs (sync/airwaker.py)
 
     async def stop() -> None:
         # One last attempt to deliver queued changes before the drivers close

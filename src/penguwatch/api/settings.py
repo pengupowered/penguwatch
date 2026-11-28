@@ -19,6 +19,7 @@ log line or error message carries one. Errors: {"detail", "errors": [{"where", "
 revision and the conflicting parts. Not in api/stable.STABLE: a page-only API that may change.
 """
 
+import asyncio
 import hashlib
 import json
 from functools import lru_cache
@@ -63,6 +64,10 @@ def _error(status: int, detail: str, errors=()) -> JSONResponse:
 
 def _token_set(container: AppContainer) -> bool:
     return bool(getattr(container.security, "access_token", "") or "")
+
+
+def _short_token(container: AppContainer) -> bool:
+    return bool(getattr(container.security, "short_token", False))
 
 
 def _about(container: AppContainer, manager: SettingsManager) -> About:
@@ -120,7 +125,7 @@ async def get_settings(request: Request):
                                states={k: ItemState(**s) for k, s in state["states"].items()})
                for name, state in lists.items()},
         secrets={k: SecretState(**v) for k, v in manager.secret_states().items()},
-        about=_about(container, manager), token_set=_token_set(container))
+        about=_about(container, manager), token_set=_token_set(container), short_token=_short_token(container))
 
 
 @router.get("/settings/values", response_model=SettingsValues, summary="The effective setting values")
@@ -198,7 +203,7 @@ async def import_settings(request: Request):
     if len(raw) > IMPORT_MAX_BYTES:
         return _error(422, f"That file is too big to be a settings file (at most {IMPORT_MAX_BYTES // 1024} KiB)")
     try:
-        draft = manager.import_yaml(raw.decode("utf-8"))
+        draft = await asyncio.to_thread(manager.import_yaml, raw.decode("utf-8"))  # ~1 s of YAML parsing: not in the event loop
     except UnicodeDecodeError:
         return _error(422, "That file is not UTF-8 text")
     except ValueError as e:

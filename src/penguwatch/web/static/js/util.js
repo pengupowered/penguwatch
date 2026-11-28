@@ -129,13 +129,103 @@ export function keepOneTicked(input) {
 
 // The built-in rating sources a title has a value for (state.ratingSources lists them; a title keeps each in its
 // `<source id>_rating` column). IMDb first, as before.
+//
+// The IMDb column holds a stand-in for an anime without an IMDb score (`imdb_rating_source`: "mal", ...): the badge
+// then says what it is. A title that is not out yet keeps its ratings, muted (they come from a few early voters).
+export function standInLabel(source) {
+  return source && source !== "imdb" ? String(source).toUpperCase() : "";
+}
+
 export function ratingBadges(show) {
   const builtin = (state.ratingSources || []).filter((s) => s.builtin);
   builtin.sort((a, b) => (a.id === "imdb" ? -1 : 0) - (b.id === "imdb" ? -1 : 0));
+  const unreleased = show.is_released === false ? " rating-unreleased" : "";
   return builtin
     .filter((s) => show[s.id + "_rating"])
-    .map((s) => `<span class="rating" title="${esc(s.label)} rating"><b>${esc(s.label)}</b> ${Number(show[s.id + "_rating"]).toFixed(1)}</span>`)
+    .map((s) => {
+      const standIn = s.id === "imdb" ? standInLabel(show.imdb_rating_source) : "";
+      const label = standIn || s.label;
+      const tip = standIn ? `${standIn} rating, shown here because this title has no IMDb rating` : s.label + " rating";
+      return `<span class="rating${unreleased}" title="${esc(tip)}"><b>${esc(label)}</b> ${Number(show[s.id + "_rating"]).toFixed(1)}</span>`;
+    })
     .join("");
+}
+
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+// "1 Oct 2027" from "2027-10-01" ("" for anything else)
+export function fmtReleaseDate(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  return m ? `${Number(m[3])} ${MONTHS[Number(m[2]) - 1]} ${m[1]}` : "";
+}
+
+// --- Air times: an episode airs at a moment (`air_at`, a UTC instant), shown in the household's time zone ---
+
+// The household's zone (an IANA name, from a <meta> of the page); "" when it is unknown or not one the browser has, and
+// then the browser's own zone stands in. So a phone abroad still shows the household's time.
+export const HOUSEHOLD_ZONE = (() => {
+  const name = document.querySelector('meta[name="penguwatch-timezone"]')?.content || "";
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: name || undefined });
+    return name;
+  } catch {
+    return "";
+  }
+})();
+
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const dayParts = new Intl.DateTimeFormat("en-CA", { timeZone: HOUSEHOLD_ZONE || undefined, year: "numeric", month: "2-digit", day: "2-digit" });
+
+// "2026-11-26": the household's date at `when` (a Date; now by default).
+export function householdDay(when = new Date()) {
+  return dayParts.format(when);
+}
+
+// "10:26 AM" (the browser's locale format) in the household's zone; "" for no instant.
+export function fmtAirTime(airAt) {
+  const when = airAt ? new Date(airAt) : null;
+  if (!when || Number.isNaN(when.getTime())) return "";
+  return new Intl.DateTimeFormat(undefined, { timeZone: HOUSEHOLD_ZONE || undefined, hour: "numeric", minute: "2-digit" }).format(when);
+}
+
+// "Thu 27 Nov" from "2026-11-27" ("" for anything else)
+export function fmtDayName(iso) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || "");
+  if (!m) return "";
+  const weekday = DAY_NAMES[new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).getUTCDay()];
+  return `${weekday} ${Number(m[3])} ${MONTHS[Number(m[2]) - 1]}`;
+}
+
+const dayAfter = (iso) => {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso);
+  return new Date(Date.UTC(+m[1], +m[2] - 1, +m[3] + 1)).toISOString().slice(0, 10);
+};
+
+// When an episode airs: "today 10:26 AM", "tomorrow 10:26 AM", "Thu 27 Nov, 10:26 AM"; without a time (`airAt` empty) just
+// "today", "tomorrow" or "Thu 27 Nov". `airDate` is the household's day (used when there is no instant).
+export function fmtAirWhen(airAt, airDate, now = new Date()) {
+  const time = fmtAirTime(airAt);
+  const day = time ? householdDay(new Date(airAt)) : String(airDate || "").slice(0, 10);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return time;
+  const today = householdDay(now);
+  if (day === today) return time ? `today ${time}` : "today";
+  if (day === dayAfter(today)) return time ? `tomorrow ${time}` : "tomorrow";
+  return time ? `${fmtDayName(day)}, ${time}` : fmtDayName(day);
+}
+
+// The page's copy of the server's "has it aired" rule: the instant when there is one, else the day.
+export function hasAired(airAt, airDate, now = new Date()) {
+  if (airAt) return new Date(airAt).getTime() <= now.getTime();
+  return Boolean(airDate) && String(airDate).slice(0, 10) <= householdDay(now);
+}
+
+// The badge of a title that is not out yet: "Out 1 Oct 2027" with a date, else "Not out yet". Nothing for a title that
+// is out (or whose answer is unknown). The look of the Tidy tab's "Premieres" badge. Before the catalogue has given a
+// release date, the next episode's air date (the first one, for a title that isn't out) stands in.
+export function notOutBadge(show) {
+  if (show.is_released !== false) return "";
+  const when = fmtReleaseDate(show.released_on || show.next_episode_air_date);
+  return `<span class="badge quiet st-busy not-out" title="Not out yet: its ratings come from a few early voters">${icon("clock")}${when ? `Out ${esc(when)}` : "Not out yet"}</span>`;
 }
 
 // Badges for the custom rating sources a title has a value for: icon, the source's short label, the value. `sources` is

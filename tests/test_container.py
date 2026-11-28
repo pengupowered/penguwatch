@@ -8,15 +8,11 @@ from penguwatch.api.deps import (
     AppContainer, get_config, get_container, get_drivers, get_optimizer, get_repo, get_sync,
     install,
 )
-from penguwatch.db.repository import DatabaseRepository
 
 
 @pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(db_path=str(tmp_path / "container.db"))
-    await r.initialize(default_services=[])
-    yield r
-    await r.close()
+async def repo(make_repo):
+    return await make_repo("container.db")
 
 
 @pytest.fixture

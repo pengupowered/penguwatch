@@ -7,7 +7,6 @@ import aiosqlite
 from penguwatch import clock
 from penguwatch.config import OptimizerConfig
 from penguwatch.db.migrations import run_migrations
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import OptimizerPlan, OptimizerRecommendation, ServiceConfig, Show, ShowStatus
 from penguwatch.optimizer.engine import SubscriptionOptimizer
 from penguwatch.optimizer.planner import build_rotation
@@ -230,16 +229,14 @@ def test_next_renewal_yearly_leap_day():
 
 # --- storage ---
 
-async def test_billing_period_round_trips_and_seeding_keeps_it(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "b.db"))
-    await repo.initialize([svc("net", 12.0)])
+async def test_billing_period_round_trips_and_seeding_keeps_it(make_repo):
+    repo = await make_repo("b.db", [svc("net", 12.0)])
     await repo.upsert_service(ServiceConfig(id="net", name="Net", monthly_cost=1.5, is_active=True,
                                             billing_period="yearly", renewal_date="2027-01-01"))
     got = await repo.get_service("net")
     assert got.billing_period == "yearly" and got.renewal_date == "2027-01-01"
     await repo.initialize([svc("net", 12.0)])  # seeding again at start-up
     assert (await repo.get_service("net")).billing_period == "yearly"
-    await repo.close()
 
 
 async def test_migration_0005_fresh_and_legacy():
@@ -260,10 +257,9 @@ async def test_migration_0005_fresh_and_legacy():
 
 # --- end to end ---
 
-async def test_plan_end_to_end_yearly_and_watching(tmp_path):
+async def test_plan_end_to_end_yearly_and_watching(make_repo):
     today = clock.today()
-    repo = DatabaseRepository(str(tmp_path / "e.db"))
-    await repo.initialize([
+    repo = await make_repo("e.db", [
         svc("hulu", 10.0, renewal_day=min(28, today.day)),
         svc("yr", 5.0),
         svc("idle", 8.0),
@@ -282,7 +278,6 @@ async def test_plan_end_to_end_yearly_and_watching(tmp_path):
     assert by["idle"].status == "consider_cancel"
     assert plan.savable_monthly_cost == 8.0
     assert plan.unused_monthly_cost == 23.0  # legacy field untouched: hulu, idle and yr have no viewing
-    await repo.close()
 
 
 def test_planner_never_cancels_a_check_service():

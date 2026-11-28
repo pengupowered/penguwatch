@@ -3,7 +3,7 @@
 `normalize` ignores case, accents and punctuation and folds Japanese long vowels, so "Shogun", "Shougun",
 "Shoogun" and "Shōgun" all become "shogun". It is applied to both sides of a search. `build_search_text`
 makes the stored haystack of a title: every searchable field normalized, plus a copy with the spaces removed
-so that "rezero" finds "Re:Zero".
+so that "rezero" finds "Re:Zero", plus the initials of its names ("snl" finds "Saturday Night Live").
 """
 
 import html
@@ -54,13 +54,37 @@ def compact(text: Optional[str]) -> str:
     return normalize(text).replace(" ", "")
 
 
+MIN_INITIALS = 2
+# Brackets of the stored initials: a plain query (letters and digits only) can never match inside them, because the
+# letters are separated by \x01, so "sn" does not find the initials "snl"; only `initials_token` does.
+_INITIALS_OPEN, _INITIALS_GAP = "\x02", "\x01"
+
+
+def initials(text: Optional[str]) -> str:
+    """The first character of each word of `text` after `normalize`: "Saturday Night Live" -> "snl", "How I Met Your
+    Mother" -> "himym", "2 Broke Girls" -> "2bg", "Law & Order" -> "lo" ("&" is punctuation, so it is no word).
+    Digits count like letters and a number is one word ("SNL50" is one word, "s"). Articles count too ("The Office"
+    -> "to"; people type "tbbt" for The Big Bang Theory). A name of one word has no initials worth matching: ""."""
+    letters = "".join(w[0] for w in normalize(text).split())
+    return letters if len(letters) >= MIN_INITIALS else ""
+
+
+def initials_token(letters: str) -> str:
+    """How initials sit inside the stored search text; the query side of `search_clause` builds the same string."""
+    return _INITIALS_OPEN + _INITIALS_GAP.join(letters) + _INITIALS_OPEN
+
+
 def build_search_text(title: Optional[str], en_title: Optional[str], alt_titles: Iterable[str],
                       network: Optional[str], genres: Iterable[str]) -> str:
     """The haystack stored with a title: normalized fields (one per line), a blank line, then the same fields
     with their spaces removed. A query matches inside one field, never across two."""
-    fields = [normalize(f) for f in (title, en_title, *alt_titles, network, *genres)]
+    names = (title, en_title, *alt_titles)
+    fields = [normalize(f) for f in (*names, network, *genres)]
     fields = [f for f in fields if f]
-    return FIELD_SEPARATOR.join(fields) + COPY_SEPARATOR + FIELD_SEPARATOR.join(f.replace(" ", "") for f in fields)
+    # a third part holds the initials of every name (see `initials_token`), found by equality only
+    tokens = dict.fromkeys(initials_token(i) for i in map(initials, names) if i)
+    return (FIELD_SEPARATOR.join(fields) + COPY_SEPARATOR + FIELD_SEPARATOR.join(f.replace(" ", "") for f in fields)
+            + COPY_SEPARATOR + FIELD_SEPARATOR.join(tokens))
 
 
 def clean_en_title(title: Optional[str], en_title: Optional[str]) -> Optional[str]:
@@ -100,27 +124,47 @@ def title_names(title: object) -> List[str]:
     return [n for n in [*names, *clean_alt_titles(getattr(title, "alt_titles", None))] if isinstance(n, str) and n]
 
 
-def rank_matches(query: str, items: Iterable, names=title_names, year=lambda item: getattr(item, "year", None)) -> list:
+def votes_of(item: object) -> int:
+    """How popular a catalogue result is: the most votes any of its ratings carries (0 when none says)."""
+    ratings = getattr(item, "ratings", None)
+    if not isinstance(ratings, dict):
+        ratings = item.get("ratings") if isinstance(item, dict) else None
+    best = 0
+    for reading in (ratings or {}).values():
+        votes = reading.get("votes") if isinstance(reading, dict) else getattr(reading, "votes", None)
+        if isinstance(votes, (int, float)) and votes > best:
+            best = int(votes)
+    return best
+
+
+def rank_matches(query: str, items: Iterable, names=title_names, year=lambda item: getattr(item, "year", None),
+                 in_library=lambda item: False, popularity=votes_of) -> list:
     """`items` (catalogue results) with the best matches for `query` first; the one place that orders search results,
     for every catalogue driver and for the answer of the search route.
 
-    Three groups, compared with `normalize` (case, accents, punctuation) and `compact` (spaces) on every name:
+    Four groups, compared with `normalize` (case, accents, punctuation) and `compact` (spaces) on every name:
     1. a name equals the query ("Saturday Night Live"); within it the earliest year first, since the original of a
        title usually predates its remakes and foreign versions, and a missing year last;
-    2. a name starts with the query ("Saturday Night Live: Weekend Update");
-    3. the rest, which is the catalogue's own order.
+    2. a name has the query as its initials ("snl" for "Saturday Night Live"; only queries of 2+ characters); within
+       it the titles `in_library` first, then the most `popularity` (votes), then the catalogue's order;
+    3. a name starts with the query ("Saturday Night Live: Weekend Update");
+    4. the rest, which is the catalogue's own order.
     The sort is stable, so ties keep the order they came in (the function can be applied again without a change)."""
     wanted, wanted_compact = normalize(query), compact(query)
     if not wanted:
         return list(items)
+    initials_wanted = wanted_compact if len(wanted_compact) >= MIN_INITIALS else None
 
-    def key(item: object) -> Tuple[int, int]:
-        seen = [(normalize(n), compact(n)) for n in names(item)]
+    def key(item: object) -> Tuple[int, int, int]:
+        all_names = names(item)
+        seen = [(normalize(n), compact(n)) for n in all_names]
         if any(n == wanted or c == wanted_compact for n, c in seen):
             y = year(item)
-            return 0, y if isinstance(y, int) and y > 0 else 10**6
+            return 0, y if isinstance(y, int) and y > 0 else 10**6, 0
+        if initials_wanted and any(initials(n) == initials_wanted for n in all_names):
+            return 1, 0 if in_library(item) else 1, -popularity(item)
         if any(n.startswith(wanted) or c.startswith(wanted_compact) for n, c in seen):
-            return 1, 0
-        return 2, 0
+            return 2, 0, 0
+        return 3, 0, 0
 
     return sorted(items, key=key)

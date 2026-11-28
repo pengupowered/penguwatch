@@ -9,8 +9,12 @@ import { S, changed, inDraft, isEnv, setValue, valueOf, valueState } from "./sto
 const idOf = (key) => `set-in-${key.replace(/[^a-z0-9]+/gi, "-")}`;
 
 export const driverLabel = (name) => (S.schema.drivers.find((d) => d.name === name) || { label: name }).label;
+// An ordered pick of the page's tabs (display.phone_tabs): the same widget, its items the schema's choices.
+const tabLabel = (spec, route) => (spec.choice_labels && spec.choice_labels[route]) || route;
+const itemLabel = (spec, name) => (spec.type === "tabs" ? tabLabel(spec, name) : driverLabel(name));
 const roleOf = (spec) => (S.schema.roles || []).find((r) => `drivers.${r.role}` === spec.key);
 const offering = (spec) => {
+  if (spec.type === "tabs") return (spec.choices || []).map((name) => ({ name, label: tabLabel(spec, name) }));
   const role = roleOf(spec);
   return S.schema.drivers.filter((d) => !role || d.offers.includes(role.capability));
 };
@@ -37,14 +41,14 @@ function zoneOptions(spec, current) {
 // ---------- the controls ----------
 function pickerHtml(spec, value, env) {
   const chosen = Array.isArray(value) ? value : [];
-  const rest = offering(spec).filter((d) => !chosen.includes(d.name));
+  const rest = spec.max_length && chosen.length >= spec.max_length ? [] : offering(spec).filter((d) => !chosen.includes(d.name));
   const off = env ? " disabled" : "";
-  const rows = chosen.map((name, i) => `<li><span>${esc(driverLabel(name))}</span>
-      <button type="button" class="btn icon sm" data-action="settings-driver" data-key="${esc(spec.key)}" data-op="up" data-name="${esc(name)}" aria-label="Move ${esc(driverLabel(name))} up"${i === 0 || env ? " disabled" : ""}>${icon("up")}</button>
-      <button type="button" class="btn icon sm set-down" data-action="settings-driver" data-key="${esc(spec.key)}" data-op="down" data-name="${esc(name)}" aria-label="Move ${esc(driverLabel(name))} down"${i === chosen.length - 1 || env ? " disabled" : ""}>${icon("up")}</button>
-      <button type="button" class="btn sm danger" data-action="settings-driver" data-key="${esc(spec.key)}" data-op="remove" data-name="${esc(name)}" aria-label="Remove ${esc(driverLabel(name))}"${off}>Remove</button></li>`).join("");
-  const add = rest.length ? `<span class="set-add"><label class="sr-only" for="${idOf(spec.key)}-add">Add a source to ${esc(spec.label)}</label>
-      <select class="input" id="${idOf(spec.key)}-add" data-add="${esc(spec.key)}"${off}><option value="">Add a source…</option>${rest.map((d) => `<option value="${esc(d.name)}">${esc(d.label)}</option>`).join("")}</select></span>` : "";
+  const rows = chosen.map((name, i) => `<li><span>${esc(itemLabel(spec, name))}</span>
+      <button type="button" class="btn icon sm" data-action="settings-driver" data-key="${esc(spec.key)}" data-op="up" data-name="${esc(name)}" aria-label="Move ${esc(itemLabel(spec, name))} up"${i === 0 || env ? " disabled" : ""}>${icon("up")}</button>
+      <button type="button" class="btn icon sm set-down" data-action="settings-driver" data-key="${esc(spec.key)}" data-op="down" data-name="${esc(name)}" aria-label="Move ${esc(itemLabel(spec, name))} down"${i === chosen.length - 1 || env ? " disabled" : ""}>${icon("up")}</button>
+      <button type="button" class="btn sm danger" data-action="settings-driver" data-key="${esc(spec.key)}" data-op="remove" data-name="${esc(name)}" aria-label="Remove ${esc(itemLabel(spec, name))}"${off}>Remove</button></li>`).join("");
+  const add = rest.length ? `<span class="set-add"><label class="sr-only" for="${idOf(spec.key)}-add">Add to ${esc(spec.label)}</label>
+      <select class="input" id="${idOf(spec.key)}-add" data-add="${esc(spec.key)}"${off}><option value="">${spec.type === "tabs" ? "Add a tab…" : "Add a source…"}</option>${rest.map((d) => `<option value="${esc(d.name)}">${esc(d.label)}</option>`).join("")}</select></span>` : "";
   return `<div class="set-picker" id="${idOf(spec.key)}"><ol class="set-order">${rows || `<li class="fine">${esc(spec.empty || "None")}</li>`}</ol>${add}</div>`;
 }
 
@@ -79,6 +83,7 @@ function controlHtml(spec, id) {
     case "driver":
       return `<select class="input" ${common} data-driver${env ? " disabled" : ""}>${offering(spec).map((d) => `<option value="${esc(d.name)}"${d.name === value ? " selected" : ""}>${esc(d.label)}</option>`).join("")}</select>`;
     case "drivers":
+    case "tabs":
       return pickerHtml(spec, value, env);
     default: {
       const ro = env ? " readonly aria-readonly=\"true\"" : "";
@@ -263,7 +268,7 @@ export function driverOp(key, op, name) {
     [list[i], list[j]] = [list[j], list[i]];
   }
   const min = spec.min_length || 0;
-  if (list.length < min) { S.invalid[key] = `At least ${min} source${min === 1 ? "" : "s"} is needed.`; changed(); return; }
+  if (list.length < min) { S.invalid[key] = `At least ${min} ${spec.type === "tabs" ? "tab" : "source"}${min === 1 ? "" : "s"} ${min === 1 ? "is" : "are"} needed.`; changed(); return; }
   setValue(key, list);
   const row = document.getElementById(`${idOf(key)}-row`);
   rebuildControl(row, spec);
@@ -307,7 +312,7 @@ export function refreshRows(root = document.getElementById("settings-tab")) {
       // redrawn when the rows on screen are not the value (a reset, a restored version, a discarded draft); never
       // while one of them has the focus, and never when they already match (a blur's change event lands here too)
       if (!same(readPeople(row), peopleNow(spec)) && !row.contains(document.activeElement)) rebuildControl(row, spec);
-    } else if (spec.type === "drivers") { /* rebuilt by driverOp */ }
+    } else if (spec.type === "drivers" || spec.type === "tabs") { /* rebuilt by driverOp */ }
     else if (spec.type === "hour") input.value = String(value);
     else if (spec.type === "number" || spec.type === "integer") { if (parse(spec, input.value) !== value) input.value = String(value ?? ""); }
     else if (input.value !== String(value ?? "")) input.value = value ?? "";
@@ -315,7 +320,7 @@ export function refreshRows(root = document.getElementById("settings-tab")) {
   root.querySelectorAll("[data-action=settings-choice]").forEach((b) => {
     b.setAttribute("aria-pressed", String(String(valueOf(b.dataset.key)) === b.dataset.arg));
   });
-  root.querySelectorAll(".set-row[data-type=drivers]").forEach((row) => {
+  root.querySelectorAll(".set-row[data-type=drivers], .set-row[data-type=tabs]").forEach((row) => {
     const spec = S.spec[row.dataset.key];
     const html = controlHtml(spec, idOf(spec.key));
     const box = row.querySelector("[data-control]");

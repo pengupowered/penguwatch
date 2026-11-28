@@ -8,7 +8,7 @@ from datetime import timedelta
 import pytest
 
 from penguwatch import clock
-from penguwatch.db.episodes import format_episode_code  # noqa: F401
+from penguwatch.neutral.episodes import format_episode_code  # noqa: F401
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.db.services import EFFECTIVELY_ACTIVE_SQL
 from penguwatch.db.shows import household_tx
@@ -85,7 +85,8 @@ async def test_schedule_matches_the_substr_filter_at_the_edges(setup_test_app):
                                           "next_episode_number": 1})
     for days_ahead in (0, 1, 7, 45):
         new = await repo.get_upcoming_schedule(days_ahead=days_ahead)
-        assert new == await legacy_schedule(repo, days_ahead)
+        assert [{k: v for k, v in r.items() if k not in ("next_episode_air_at", "runtime_minutes")} for r in new] \
+            == await legacy_schedule(repo, days_ahead)
     got = {r["next_episode_title"] for r in await repo.get_upcoming_schedule(days_ahead=45)}
     assert {"e1", "e2", "e3", "e4", "e5", "e6", "e9"} <= got  # inside, including the last day with a time part
     assert not ({"e0", "e7", "e8", "undated", "empty"} & got)  # -3 days, +46 days, no date
@@ -101,6 +102,7 @@ async def test_schedule_matches_the_substr_filter_on_the_seed(tmp_path):
     try:
         for days_ahead in (0, 14, 45, 400):
             new = await repo.get_upcoming_schedule(days_ahead=days_ahead)
-            assert new == await legacy_schedule(repo, days_ahead)
+            assert [{k: v for k, v in r.items() if k not in ("next_episode_air_at", "runtime_minutes")} for r in new] \
+            == await legacy_schedule(repo, days_ahead)
     finally:
         await repo.close()

@@ -37,7 +37,7 @@ let notes = [];         // [{level, html, validation?}] under the page header
 function setNotes(list, quiet = false) {
   notes = list;
   const box = $("settings-notes");
-  box.innerHTML = notes.map((n) => `<div class="result st-${n.level}" data-note>${icon(n.level === "crit" ? "warn" : n.level === "warn" ? "warn" : "info")}<span>${n.html}</span></div>`).join("");
+  box.innerHTML = notes.map((n) => `<div class="result st-${esc(n.level)}" data-note>${icon(n.level === "crit" ? "warn" : n.level === "warn" ? "warn" : "info")}<span>${n.html}</span></div>`).join("");
   if (!quiet && notes.length) box.scrollIntoView({ block: "nearest" });
 }
 const addNote = (level, html) => setNotes([...notes, { level, html }]);
@@ -154,7 +154,8 @@ function updateChrome() {
   $("settings-meta").textContent = n && hasProblems() ? `${n} unsaved change${n === 1 ? "" : "s"} · Save is off until the marked fields are fixed`
     : n ? `${n} unsaved change${n === 1 ? "" : "s"}` : `revision ${S.server.revision}${ago} · nothing changes until Save`;
   const banner = $("settings-banner");
-  const bannerHtml = S.server.token_set ? ""
+  const bannerHtml = S.server.token_set ? (S.server.short_token
+    ? `<div class="result st-warn" data-banner="short-token">${icon("warn")}<span><b>The access token is short:</b> use 20 or more random characters for <code>PENGUWATCH_ACCESS_TOKEN</code>, for example the output of <code>openssl rand -hex 24</code>.</span></div>` : "")
     : `<div class="result st-warn" data-banner="no-token">${icon("warn")}<span><b>No access token set:</b> anyone who can reach this port can change these settings, including where notifications are sent. Set <code>PENGUWATCH_ACCESS_TOKEN</code> if it is reachable beyond this PC.</span></div>`;
   if (banner._html !== bannerHtml) { banner.innerHTML = bannerHtml; banner._html = bannerHtml; }
 }

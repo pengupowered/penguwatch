@@ -38,6 +38,10 @@ _REGISTRY = [
     (18, "staged_cursor", "0018_staged_cursor"),
     (19, "settings", "0019_settings"),
     (20, "household_members", "0020_household_members"),
+    (21, "released_first", "0021_released_first"),
+    (22, "air_times", "0022_air_times"),
+    (23, "search_initials", "0023_search_initials"),
+    (24, "stand_in_labels", "0024_stand_in_labels"),
 ]
 
 MIGRATIONS: List[Tuple[int, str, Migration]] = [

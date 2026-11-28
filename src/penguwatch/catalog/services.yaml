@@ -3,6 +3,13 @@
 # you never edited, and never the price, renewal, notes or active state. Aliases and titles describe US streaming.
 # monthly_cost values are US list prices for an ad-free standard tier (checked 2026-10-11); Apple TV+, Prime Video,
 # Hulu, Disney+ and Peacock were not re-checked.
+#
+# anime_default: where an anime goes when no service's aliases match its network: `service` is the id of a service
+# below, `network` the name it shows as the title's network when the catalogue gave none.
+anime_default:
+  service: "crunchyroll"
+  network: "Crunchyroll"
+
 services:
   - id: "apple_tv"
     name: "Apple TV+"

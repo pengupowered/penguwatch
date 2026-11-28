@@ -3,20 +3,20 @@
 import logging
 import platform
 import time
-from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
-from penguwatch import clock
+from penguwatch import memory
 from penguwatch import __version__, activity
 from penguwatch.api.deps import AppContainer, get_container, get_repo
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.drivers import DRIVERS
 from penguwatch import telemetry
 from penguwatch.observability import metrics, render_prometheus
-from penguwatch.security import rate_limit, session_status
+from penguwatch.security import can_edit, rate_limit, session_status
+from penguwatch.sync.summary import age_seconds, sync_facts
 
 router = APIRouter(tags=["System"])
 client_logger = logging.getLogger("penguwatch.client")
@@ -103,43 +103,7 @@ async def get_stats(repo: DatabaseRepository = Depends(get_repo)):
 
 
 def _rss_bytes() -> int:
-    try:
-        with open("/proc/self/status", encoding="ascii") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
-    return 0
-
-
-def _age_seconds(iso: str) -> float:
-    if not iso:
-        return -1.0
-    try:
-        when = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        if when.tzinfo is None:
-            when = when.replace(tzinfo=timezone.utc)
-        return max(0.0, (clock.utc_now() - when).total_seconds())
-    except ValueError:
-        return -1.0
-
-
-async def _sync_facts(c: AppContainer) -> Dict[str, Any]:
-    """The library driver's sync state (the System tab and the state gauges)."""
-    sync = c.sync
-    if sync is None:
-        return {"driver": None, "label": None, "authenticated": False, "last_sync": None, "last_error": None,
-                "review_mode": None}
-    return {
-        "driver": sync.library.name,
-        "label": sync.library.label,
-        "remote": sync.library.remote,
-        "authenticated": sync.library.is_connected(),
-        "last_sync": await sync.get_state("last_sync"),
-        "last_error": await sync.get_state("last_error"),
-        "review_mode": await sync.review_mode(),
-    }
+    return memory.rss_bytes()
 
 
 def _idle_facts(c: AppContainer) -> Dict[str, Any]:
@@ -169,12 +133,23 @@ async def _setup_warnings(c: AppContainer) -> List[str]:
     return await c.repository.rating_source_conflicts(specs)
 
 
+def _calendar_feed(request: Request, c: AppContainer) -> Optional[str]:
+    if not can_edit(request):
+        return None
+    if c.security and c.security.access_token:
+        return f"/api/calendar.ics?key={c.security.calendar_key}"
+    return "/api/calendar.ics"
+
+
 @router.get("/system", summary="Everything the System tab shows")
-async def system_status(c: AppContainer = Depends(get_container)):
-    """Everything the System tab shows: build, database, sync history, API latency, upstream health."""
+async def system_status(request: Request, c: AppContainer = Depends(get_container)):
+    """Everything the System tab shows: build, database, sync history, API latency, upstream health. The calendar
+    feed's key only to a request with full access (the access token, its cookie, or no token set): never to the read
+    token, which may not open the feed, and for which the key (from the token) would be an offline check of guesses
+    of the access token."""
     snap = await c.repository.get_system_snapshot()
-    facts = await _sync_facts(c)
-    facts["age_seconds"] = _age_seconds(facts["last_sync"])
+    facts = await sync_facts(c.sync)
+    facts["age_seconds"] = age_seconds(facts["last_sync"])
     now = time.time()
     return {
         "version": __version__,
@@ -182,6 +157,9 @@ async def system_status(c: AppContainer = Depends(get_container)):
         "started_at": metrics.started_at,
         "uptime_seconds": round(now - metrics.started_at),
         "rss_bytes": _rss_bytes(),
+        # usage against the container's cap (penguwatch.memory): source "cgroup" in a container, else the process's
+        # resident memory and no limit
+        "memory": memory.read(),
         "database": {
             "bytes": snap["db_bytes"], "wal_bytes": snap["wal_bytes"], "shows": snap["shows"],
             "episodes": snap["episodes"], "shows_by_status": snap["shows_by_status"],
@@ -201,18 +179,18 @@ async def system_status(c: AppContainer = Depends(get_container)):
         "webhooks": {"hooks": c.webhooks.describe() if c.webhooks else [],
                      "recent": list(reversed(c.webhooks.recent)) if c.webhooks else []},
         "security": c.security.describe() if c.security else None,
-        # Calendar apps can't send auth headers, so with a token set the feed URL carries a derived key
-        "calendar_feed": (
-            f"/api/calendar.ics?key={c.security.calendar_key}"
-            if c.security and c.security.access_token else "/api/calendar.ics"
-        ),
+        # replies a driver refused as over its size limit, newest first (cleared when that call later succeeds)
+        "too_large": metrics.too_large_list(),
+        # Calendar apps can't send auth headers, so with a token set the feed URL carries a derived key; null for the
+        # read token
+        "calendar_feed": _calendar_feed(request, c),
     }
 
 
 @metrics_router.get("/metrics", include_in_schema=False)
 async def prometheus_metrics(c: AppContainer = Depends(get_container)):
     snap = await c.repository.get_system_snapshot()
-    facts = await _sync_facts(c)
+    facts = await sync_facts(c.sync)
     driver = {"driver": facts["driver"] or ""}
     gauges: List[Tuple[str, str, Dict[str, Any], float]] = []
     for status, n in snap["shows_by_status"].items():
@@ -223,17 +201,24 @@ async def prometheus_metrics(c: AppContainer = Depends(get_container)):
     for label, value in (("pending", pending), ("awaiting_approval", ob["awaiting"] or 0), ("failing", ob["failing"] or 0)):
         gauges.append(("penguwatch_outbox_items", "Local changes waiting to reach the library.", {"state": label}, value))
     gauges.append(("penguwatch_outbox_oldest_age_seconds", "Age of the oldest queued change (-1 = none).", {},
-                   _age_seconds(ob["oldest"].replace(" ", "T") + "Z") if ob["oldest"] else -1))
+                   age_seconds(ob["oldest"].replace(" ", "T") + "Z") if ob["oldest"] else -1))
     gauges.append(("penguwatch_database_bytes", "SQLite file sizes.", {"file": "db"}, snap["db_bytes"]))
     gauges.append(("penguwatch_database_bytes", "SQLite file sizes.", {"file": "wal"}, snap["wal_bytes"]))
     gauges.append(("penguwatch_library_connected", "1 when the library driver's account is connected.", driver,
                    1 if facts["authenticated"] else 0))
     gauges.append(("penguwatch_library_last_sync_age_seconds", "Seconds since the last successful sync (-1 = never).",
-                   driver, _age_seconds(facts["last_sync"])))
+                   driver, age_seconds(facts["last_sync"])))
     gauges.append(("penguwatch_library_last_error", "1 when the last sync recorded an error.", driver,
                    1 if facts["last_error"] else 0))
     gauges.append(("penguwatch_review_mode", "1 when changes wait for approval.", {}, 1 if facts["review_mode"] else 0))
     gauges.append(("penguwatch_process_resident_memory_bytes", "Resident memory.", {}, _rss_bytes()))
+    mem = memory.read()
+    if mem["source"] == "cgroup":
+        gauges.append(("penguwatch_container_memory_used_bytes",
+                       "Memory the container uses (cgroup memory.current minus inactive file cache).", {}, mem["used_bytes"]))
+    if mem["limit_bytes"]:
+        gauges.append(("penguwatch_container_memory_limit_bytes", "The container's memory cap (none: no sample).", {},
+                       mem["limit_bytes"]))
     runs = list(metrics.sync_runs)
     for status in sorted({r["status"] for r in runs if r.get("status")}):
         gauges.append(("penguwatch_sync_runs", "Sync runs held in the history ring (last 50).", {"status": status},

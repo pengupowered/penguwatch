@@ -14,29 +14,26 @@ from fastapi import HTTPException
 
 from penguwatch.api.schemas import OutgoingDiscardRequest
 from penguwatch.api.sync_review import discard_outgoing, get_sync_review
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.drivers.base import (
     OP_RATE, OP_REMOVE, OP_STATUS, OP_UNRATE, OP_UNWATCHED, OP_WATCHED, SyncOp,
 )
 from penguwatch.drivers.base import Title
 from penguwatch.drivers.simkl.client import SIMKL_BASE_URL, SimklClient
-from penguwatch.models import MediaType, ServiceConfig, Show, ShowCreateRequest, ShowStatus
+from penguwatch.models import MediaType, Show, ShowCreateRequest, ShowStatus
 from penguwatch.sync.active import remember_account
 from tests.local_helpers import local_engine
-from tests.simkl_helpers import simkl_engine
+from tests.simkl_helpers import APPLE_TV, simkl_engine
 from tests.test_two_way_sync import ACTIVITIES_1, SEVERANCE, mock_reads
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "round2.db"), key_providers=("simkl",))
-    await repo.initialize([ServiceConfig(id="apple_tv", name="Apple TV+", monthly_cost=9.99, aliases=["Apple TV+"])])
+async def env(make_repo):
+    repo = await make_repo("round2.db", [APPLE_TV], key_providers=("simkl",))
     await repo.set_state("sync_review_mode", "off")
     client = SimklClient(client_id="cid", access_token="tok")
     client.retry_base_delay = 0
-    yield repo, client
+    yield repo, client  # no engine here (the tests build their own), so no make_sync_env
     await client.aclose()
-    await repo.close()
 
 
 def capture_posts():
@@ -227,8 +224,8 @@ async def early_env(repo, review):
 
 
 async def add_early(repo, sync, name):
-    from penguwatch.api.titles import _create_title
-    return await _create_title(ShowCreateRequest(title=name, year=2022), repo, sync, set())
+    from penguwatch.sync.add_title import create_title
+    return await create_title(ShowCreateRequest(title=name, year=2022), repo, sync, set())
 
 
 @pytest.mark.parametrize("review", ["off", "on"])

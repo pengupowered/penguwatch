@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 from penguwatch import clock
 from penguwatch.models import Show, ShowStatus, MediaType
 from penguwatch.db.episodes import format_episode_code
+from penguwatch.release import FIRST_EPISODE_AT_SQL, FIRST_EPISODE_SQL, aired_sql, instant_stamp, out_sql
 from penguwatch.db.services import EFFECTIVELY_ACTIVE_SQL
 from penguwatch.db.shows import household_tx, title_ids_tx
 
@@ -29,7 +30,7 @@ class ViewsMixin:
         out: List[Dict[str, Any]] = []
         if completed is None:
             completed = await self.get_shows(status=ShowStatus.COMPLETED)
-        facts = await self._returning_facts(today)
+        facts = await self._returning_facts(today, instant_stamp(clock.utc_now()))
         for show in completed:
             if show.media_type == MediaType.MOVIE:
                 continue
@@ -64,7 +65,7 @@ class ViewsMixin:
         out.sort(key=lambda r: (0 if r["state"] == "available" else 1, r["first_air_date"] or "9999"))
         return out
 
-    async def _returning_facts(self, today: str) -> Dict[int, Dict[str, Any]]:
+    async def _returning_facts(self, today: str, now_at: str) -> Dict[int, Dict[str, Any]]:
         """Per completed show, computed in SQL (no Episode model per episode): the highest watched (season, number),
         the one the progress counter points at (used when nothing is marked watched), and the unwatched episodes with
         an air date after that point: their count, how many have aired, and the first one."""
@@ -73,7 +74,7 @@ class ViewsMixin:
         # episode by a descending index lookup, the progress-counter fallback (rare: nothing marked watched) by ranking
         # only those shows' episodes, then one pass over the episodes from that point on.
         cursor = await db.execute(
-            """
+            f"""
             WITH w AS (
                 SELECT s.id, s.watched_episodes, COALESCE(s.episodes_synced_at, '') != '' AS synced,
                        (SELECT e.season FROM episodes e WHERE e.show_id = s.id AND e.season > 0 AND COALESCE(e.is_watched, 0) != 0
@@ -98,7 +99,7 @@ class ViewsMixin:
                 FROM w LEFT JOIN fb ON fb.show_id = w.id
             ),
             agg AS (
-                SELECT p.id AS show_id, COUNT(*) AS new_count, SUM(substr(e.air_date, 1, 10) <= ?) AS aired_count,
+                SELECT p.id AS show_id, COUNT(*) AS new_count, SUM({aired_sql('e')}) AS aired_count,
                        MIN(e.season) AS first_season
                 FROM p JOIN episodes e ON e.show_id = p.id AND e.season >= p.ps
                 WHERE e.season > 0 AND e.air_date IS NOT NULL AND e.air_date != '' AND COALESCE(e.is_watched, 0) = 0
@@ -117,7 +118,7 @@ class ViewsMixin:
                   AND COALESCE(e.is_watched, 0) = 0 AND (agg.first_season > p.ps OR e.number > p.pn)
                 ORDER BY e.number LIMIT 1)
             """,
-            (today,),
+            (now_at, today),
         )
         return {r["show_id"]: dict(r) for r in await cursor.fetchall()}
 
@@ -146,7 +147,7 @@ class ViewsMixin:
                     "show": show, "kind": "sequel",
                     "state": "upcoming" if (not year or year > this_year) else "available",
                     "new_count": None, "first_code": f"sequel:{sid}", "first_air_date": f"{year}-01-01" if year else None,
-                    "new_season": None, "sequel": sq,
+                    "new_season": None, "sequel": {**sq, "year": year},  # the cleaned year, never the stored text
                 })
         return out
 
@@ -195,22 +196,40 @@ class ViewsMixin:
         out.sort(key=lambda r: r["last_watched_at"] or "")
         return out
 
-    async def get_up_next(self, only_active_services: bool = False, limit: int = 60) -> List[Dict[str, Any]]:
+    async def get_up_next(self, only_active_services: bool = False, limit: int = 60,
+                           released: Optional[bool] = None) -> List[Dict[str, Any]]:
         """Shows in progress with their next unwatched aired episode (like Trakt's 'Up Next')."""
         db = await self.read_connection()
         query = f"""
-            SELECT s.*, svc.name AS service_name, {EFFECTIVELY_ACTIVE_SQL} AS service_active
+            SELECT s.*, svc.name AS service_name, {EFFECTIVELY_ACTIVE_SQL} AS service_active,
+                   {FIRST_EPISODE_SQL} AS first_episode_on, {FIRST_EPISODE_AT_SQL} AS first_episode_at
             FROM shows s
             LEFT JOIN services svc ON s.service_id = svc.id
             WHERE s.status = 'watching' AND COALESCE(s.media_type, 'show') != 'movie'
         """
         if only_active_services:
             query += " AND " + EFFECTIVELY_ACTIVE_SQL
+        params: List[Any] = []
+        if released is not None:  # True: only titles that are out; False: only those not out (penguwatch.release)
+            out, params = out_sql(clock.today())
+            query += f" AND COALESCE({out}, 0) = {1 if released else 0}"
         query += " ORDER BY s.last_watched_at DESC NULLS LAST, s.updated_at DESC LIMIT ?"
-        cursor = await db.execute(query, (limit,))
+        cursor = await db.execute(query, (*params, limit))
         rows = await cursor.fetchall()
         all_ids = await title_ids_tx(db, [r["id"] for r in rows])
         people = await household_tx(db, [r["id"] for r in rows])
+        # Each title's next episode (its next_to_watch code), all read in one query
+        wanted: Dict[int, Any] = {}
+        for r in rows:
+            code = (r["next_to_watch"] or "").upper() if "next_to_watch" in r.keys() else ""
+            if not code:
+                continue
+            try:
+                s_part, e_part = code.lstrip("S").split("E", 1)
+                wanted[r["id"]] = (int(s_part), int(e_part))
+            except (ValueError, IndexError):
+                wanted[r["id"]] = None
+        found = await self._episodes_at(db, [(i, *k) for i, k in wanted.items() if k is not None])
         results = []
         for r in rows:
             show = self._row_to_show(r, all_ids.get(r["id"]), household=people.get(r["id"]))
@@ -219,29 +238,39 @@ class ViewsMixin:
             entry["service_active"] = bool(r["service_active"]) if r["service_active"] is not None else False
             nxt = None
             if show.next_to_watch:
-                code = show.next_to_watch.upper()
-                try:
-                    s_part, e_part = code.lstrip("S").split("E", 1)
-                    season, number = int(s_part), int(e_part)
-                    cur = await db.execute(
-                        "SELECT title, air_date FROM episodes WHERE show_id = ? AND season = ? AND number = ?",
-                        (show.id, season, number),
-                    )
-                    er = await cur.fetchone()
+                key = wanted.get(show.id)
+                if key is None:
+                    nxt = {"code": show.next_to_watch}
+                else:
+                    season, number = key
+                    er = found.get((show.id, season, number))
                     nxt = {
                         "season": season,
                         "number": number,
                         "code": format_episode_code(season, number),
                         "title": er["title"] if er else None,
                         "air_date": er["air_date"] if er else None,
+                        "air_at": er["air_at"] if er else None,
                     }
-                except (ValueError, IndexError):
-                    nxt = {"code": show.next_to_watch}
             entry["up_next"] = nxt
             results.append(entry)
         # Shows with something to watch first, then shows waiting on new episodes
         results.sort(key=lambda e: 0 if e["episodes_left"] > 0 else 1)
         return results
+
+    @staticmethod
+    async def _episodes_at(db, keys: List[tuple]) -> Dict[tuple, Any]:
+        """{(show id, season, number): episode row (title, air_date, air_at)} for those of `keys` that are stored."""
+        out: Dict[tuple, Any] = {}
+        for start in range(0, len(keys), 300):  # 3 parameters a key, well under SQLite's limit
+            chunk = keys[start:start + 300]
+            cursor = await db.execute(
+                "SELECT show_id, season, number, title, air_date, air_at FROM episodes "
+                f"WHERE (show_id, season, number) IN (VALUES {', '.join('(?, ?, ?)' for _ in chunk)})",
+                [v for key in chunk for v in key])
+            for er in await cursor.fetchall():
+                out[(er["show_id"], er["season"], er["number"])] = er
+        return out
 
     async def get_upcoming_schedule(self, days_ahead: int = 45) -> List[Dict[str, Any]]:
         """Returns upcoming episodes for tracked shows within days_ahead."""
@@ -252,10 +281,11 @@ class ViewsMixin:
                    s.service_id as service_id, svc.name as service_name,
                    {EFFECTIVELY_ACTIVE_SQL} as is_service_active,
                    e.air_date as next_episode_air_date,
+                   e.air_at as next_episode_air_at,
                    e.season as next_episode_season,
                    e.number as next_episode_number,
                    e.title as next_episode_title,
-                   s.priority as priority
+                   s.priority as priority, s.runtime_minutes as runtime_minutes
             FROM episodes e
             JOIN shows s ON e.show_id = s.id
             LEFT JOIN services svc ON s.service_id = svc.id
@@ -264,7 +294,7 @@ class ViewsMixin:
               AND e.air_date >= ?
               AND e.air_date < ?
               AND s.status NOT IN ('completed', 'dropped')
-            ORDER BY e.air_date ASC
+            ORDER BY e.air_date ASC, e.air_at ASC NULLS LAST
             """,
             _air_window(days_ahead),
         )
@@ -279,15 +309,15 @@ class ViewsMixin:
             f"""
             SELECT s.id, s.title, s.en_title, s.poster, s.network, s.service_id, svc.name as service_name,
                    {EFFECTIVELY_ACTIVE_SQL} as is_service_active,
-                   s.next_episode_air_date, s.next_episode_season, s.next_episode_number,
-                   s.next_episode_title, s.priority
+                   s.next_episode_air_date, s.next_episode_air_at, s.next_episode_season, s.next_episode_number,
+                   s.next_episode_title, s.priority, s.runtime_minutes
             FROM shows s
             LEFT JOIN services svc ON s.service_id = svc.id
             WHERE s.next_episode_air_date IS NOT NULL
               AND s.next_episode_air_date >= ?
               AND s.next_episode_air_date < ?
               AND s.status NOT IN ('completed', 'dropped')
-            ORDER BY s.next_episode_air_date ASC
+            ORDER BY s.next_episode_air_date ASC, s.next_episode_air_at ASC NULLS LAST
             """,
             _air_window(days_ahead),
         )
@@ -303,7 +333,9 @@ class ViewsMixin:
                 rows.append(f_dict)
                 seen_show_dates.add(key)
 
-        rows.sort(key=lambda r: (r["next_episode_air_date"] or ""))
+        # by day, then by time within it; an entry whose time is unknown after the timed ones
+        rows.sort(key=lambda r: ((r["next_episode_air_date"] or ""), r.get("next_episode_air_at") is None,
+                                 r.get("next_episode_air_at") or ""))
         people = await household_tx(db, {r["id"] for r in rows})
         for r in rows:
             r["household"] = self._household_of(people.get(r["id"]))

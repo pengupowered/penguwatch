@@ -60,6 +60,9 @@ class Metrics:
         self.upstream_last: Dict[str, Dict[str, Any]] = {}
         self.log_counts: Dict[str, int] = defaultdict(int)
         self.sync_runs: Deque[Dict[str, Any]] = deque(maxlen=50)
+        # Replies a driver refused as over its size limit, newest last: key "<service>:<call>" -> record. Kept in memory
+        # (System tab), at most TOO_LARGE_KEPT; a call that later succeeds removes its own entry.
+        self.too_large: Dict[str, Dict[str, Any]] = {}
         # (webhook name, outcome) -> count
         self.webhook_count: Dict[Tuple[str, str], int] = defaultdict(int)
         # (tool, outcome) -> count of MCP tool calls (POST /mcp)
@@ -92,6 +95,32 @@ class Metrics:
         self.upstream_last[service] = {
             "endpoint": endpoint, "status": status, "ms": round(seconds * 1000, 1), "at": time.time(),
         }
+
+    TOO_LARGE_KEPT = 20
+
+    def record_too_large(self, key: str, record: Dict[str, Any]) -> None:
+        """A reply over its limit. The same call again replaces its entry (and moves it to the newest); a title or show
+        id an earlier entry of that call had learned stays."""
+        old = self.too_large.pop(key, None) or {}
+        learned = {k: old[k] for k in ("title", "show_id") if old.get(k) is not None}
+        self.too_large[key] = {**record, **{k: v for k, v in learned.items() if record.get(k) is None}}
+        while len(self.too_large) > self.TOO_LARGE_KEPT:
+            self.too_large.pop(next(iter(self.too_large)))
+
+    def annotate_too_large(self, key: str, **fields: Any) -> None:
+        if key in self.too_large:
+            self.too_large[key].update(fields)
+
+    def clear_too_large(self, key: str) -> None:
+        if self.too_large:
+            self.too_large.pop(key, None)
+
+    def too_large_list(self) -> List[Dict[str, Any]]:
+        """Newest first."""
+        return [dict(v) for v in reversed(list(self.too_large.values()))]
+
+    def too_large_for_show(self, show_id: int) -> Optional[Dict[str, Any]]:
+        return next((dict(v) for v in self.too_large.values() if v.get("show_id") == show_id), None)
 
     def record_sync_run(self, trigger: str, started_at: float, result: Dict[str, Any]) -> None:
         self.sync_runs.append({
@@ -157,14 +186,49 @@ metrics = Metrics()
 _SECRET_PATTERNS = [
     (re.compile(r"(?i)\b(api_key|client_id|access_token|refresh_token|token|key)=([^&\s\"']+)"), r"\1=***"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{8,}"), r"\1***"),
-    (re.compile(r"(?i)([a-z0-9-]*api-key['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9]{8,}"), r"\1***"),
+    # No leading `[a-z0-9-]*`: it made this pattern quadratic on a long run of such characters (a 64,000-character URL
+    # path took ~45 s in the event loop). Redacting from `api-key` on gives the same output.
+    (re.compile(r"(?i)(api-key['\"]?\s*[:=]\s*['\"]?)[A-Za-z0-9]{8,}"), r"\1***"),
 ]
+
+# redact() never works on more than this many characters, so no pattern can be driven into a long scan by an oversized
+# message: a longer text keeps its first and last REDACT_MAX_CHARS / 2 (a traceback keeps its last line, the cause) and
+# drops the middle.
+REDACT_MAX_CHARS = 16_384
+LOG_PATH_MAX_CHARS = 200
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+# No credential the patterns mask contains one of these: a kept piece starts or ends at one, so it never begins or
+# ends inside a credential whose name was cut off (the pattern would not see it)
+_CUT_AT = re.compile(r"[&\s\"']")
+
+
+def _cut_middle(text: str) -> str:
+    """The first and last REDACT_MAX_CHARS / 2 characters of a longer text, each cut back to a _CUT_AT character (a
+    piece with none is dropped), with a note of how much is gone in between. Linear."""
+    half = REDACT_MAX_CHARS // 2
+    head, tail = text[:half], text[-half:]
+    end = _CUT_AT.search(head[::-1])
+    head = head[:len(head) - end.start()] if end else ""
+    start = _CUT_AT.search(tail)
+    tail = tail[start.start():] if start else ""
+    return f"{head}\n...[{len(text) - len(head) - len(tail)} characters cut]...\n{tail}"
 
 
 def redact(text: str) -> str:
+    if len(text) > REDACT_MAX_CHARS:
+        text = _cut_middle(text)
     for pattern, repl in _SECRET_PATTERNS:
         text = pattern.sub(repl, text)
     return text
+
+
+def log_safe(text: str, limit: int = LOG_PATH_MAX_CHARS) -> str:
+    """Text from a client (a request path) made safe for one log line: cut to `limit` characters, and every control
+    character written as \\xNN, so `%0A` in a path cannot start a forged line."""
+    cut = len(text) > limit
+    text = _CONTROL_CHARS.sub(lambda m: "\\x%02x" % ord(m.group()) if ord(m.group()) < 256 else "\\u%04x" % ord(m.group()),
+                              text[:limit])
+    return text + "...[cut]" if cut else text
 
 
 class ContextFilter(logging.Filter):
@@ -182,6 +246,28 @@ class ContextFilter(logging.Filter):
         if record.levelno >= logging.WARNING:
             metrics.log_counts[record.levelname.lower()] += 1
         return True
+
+
+class TextFormatter(logging.Formatter):
+    """The text log format. The message is redacted by ContextFilter; the traceback (and a stack) here, as the JSON
+    format and the exported spans do: an exception's text can hold a URL with credentials or a header."""
+
+    def formatException(self, ei) -> str:
+        return redact(super().formatException(ei))
+
+    def formatStack(self, stack_info: str) -> str:
+        return redact(super().formatStack(stack_info))
+
+    def format(self, record: logging.LogRecord) -> str:
+        cached = record.exc_text
+        record.exc_text = None  # never a traceback another handler formatted (and cached on the record) unredacted
+        try:
+            return super().format(record)
+        finally:
+            record.exc_text = cached
+
+
+TEXT_FORMAT = "%(asctime)s [%(levelname)s] %(name)s [%(request_id)s]: %(message)s"
 
 
 class JsonFormatter(logging.Formatter):
@@ -208,7 +294,7 @@ def configure_logging(env: Optional[EnvOverrides] = None) -> None:
     if (env.log_format or "text").lower() == "json":
         handler.setFormatter(JsonFormatter())
     else:
-        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s [%(request_id)s]: %(message)s"))
+        handler.setFormatter(TextFormatter(TEXT_FORMAT))
     root = logging.getLogger()
     for h in list(root.handlers):
         root.removeHandler(h)
@@ -217,6 +303,8 @@ def configure_logging(env: Optional[EnvOverrides] = None) -> None:
     # httpx logs every request at INFO (and puts query strings with credentials in the URL)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
+    # aiosqlite logs every statement WITH its parameters at DEBUG, and a driver's login tokens are parameters (app_state)
+    logging.getLogger("aiosqlite").setLevel(logging.WARNING)
 
 
 def set_level(name: str) -> None:
@@ -269,7 +357,7 @@ class ObservabilityMiddleware:
             if name == b"x-request-id":
                 incoming = value.decode("latin-1")
                 break
-        rid = incoming if _REQUEST_ID_RE.match(incoming) else uuid.uuid4().hex[:16]
+        rid = incoming if _REQUEST_ID_RE.fullmatch(incoming) else uuid.uuid4().hex[:16]
         token = request_id_var.set(rid)
         # On FastAPI's request span, so a request id from a log line or a response header finds its trace
         server_span = trace.get_current_span()
@@ -299,7 +387,7 @@ class ObservabilityMiddleware:
             route = self._route_template(scope, path)
             method = scope.get("method", "GET")
             self.metrics.observe_http(method, route, status, seconds)
-            line = f"{method} {path} -> {status} in {seconds * 1000:.0f} ms"
+            line = f"{log_safe(method, 16)} {log_safe(path)} -> {status} in {seconds * 1000:.0f} ms"
             if status >= 500:
                 self.logger.error(line)
             elif seconds >= self.SLOW_SECONDS:

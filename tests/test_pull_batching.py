@@ -21,7 +21,7 @@ from penguwatch import clock
 from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import MediaType, Priority, ServiceConfig, Show, ShowStatus
 from penguwatch.sync import pull as pull_module
-from penguwatch.drivers.simkl.client import SIMKL_BASE_URL, SimklClient
+from penguwatch.drivers.simkl.client import SIMKL_BASE_URL, SIMKL_DATA_URL, SimklClient
 from tests.simkl_helpers import simkl_engine
 
 GOLDEN = Path(__file__).parent / "data" / "pull_golden.json"
@@ -454,7 +454,9 @@ async def test_write_is_not_reentrant(tmp_path):
 
 
 def airing(sid, day, season=1, number=1, title="Ep"):
-    return {"ids": {"simkl": sid}, "date": f"{day}T20:00:00Z", "episode": {"season": season, "episode": number, "title": title}}
+    """One entry of SIMKL's calendar file (data.simkl.in/calendar/{tv,anime}.json)."""
+    return {"ids": {"simkl_id": sid}, "date": f"{day}T20:00:00Z", "episode": {"season": season, "episode": number},
+            "title": title}
 
 
 @pytest.mark.asyncio
@@ -465,13 +467,12 @@ async def test_schedule_only_reads_tracked_titles(tmp_path, monkeypatch):
         ids = {}
         for sid in (500001, 500002, 500003):
             ids[sid] = await repo.upsert_show(Show(ids={"simkl": sid}, title=f"Tracked {sid}"))
-        await repo.update_show_fields(ids[500003], {"episodes_synced_at": "2026-09-15T00:00:00+00:00"})  # exact list: skipped
+        await repo.update_show_fields(ids[500003], {"episodes_synced_at": "2026-09-15T00:00:00+00:00"})  # has a list
         tv = [airing(sid, "2026-10-12", number=sid % 5 + 1, title=f"E{sid}") for sid in range(600000, 600497)]
         tv += [airing(500001, "2026-10-14", number=3, title="Later"), airing(500001, "2026-10-12", number=2, title="Sooner"),
                airing(500003, "2026-10-13")]
-        respx.get(f"{SIMKL_BASE_URL}/tv/airing").respond(json=tv)
-        respx.get(f"{SIMKL_BASE_URL}/anime/airing").respond(json=[airing(500002, "2026-10-15", 2, 7, "Anime ep")])
-        respx.get(url__regex=rf"{SIMKL_BASE_URL}/(tv|anime)/calendar").respond(json={})
+        respx.get(f"{SIMKL_DATA_URL}/calendar/tv.json").respond(json=tv)
+        respx.get(f"{SIMKL_DATA_URL}/calendar/anime.json").respond(json=[airing(500002, "2026-10-15", 2, 7, "Anime ep")])
         assert len(tv) == 500
 
         reads = []
@@ -484,18 +485,19 @@ async def test_schedule_only_reads_tracked_titles(tmp_path, monkeypatch):
         monkeypatch.setattr(repo, "get_show_by_id", spy)
         touched = await sync.sync_upcoming_schedule()
         assert touched == 2
-        # not one read per airing entry
+        # not one read per calendar entry
         assert sorted(reads) == sorted([ids[500001], ids[500001], ids[500002], ids[500003]])
 
         a = await repo.get_show_by_id(ids[500001])
-        assert (a.next_episode_air_date, a.next_episode_season, a.next_episode_number, a.next_episode_title) == (
-            "2026-10-12", 1, 2, "Sooner")  # the earlier of the two entries for the same show wins
+        assert (a.next_episode_air_date, a.next_episode_season, a.next_episode_number) == ("2026-10-12", 1, 2)
+        # the earlier of the two entries for the same show wins
         assert {(e.season, e.number, e.air_date) for e in await repo.get_episodes(a.id)} == {
             (1, 3, "2026-10-14"), (1, 2, "2026-10-12")}
         b = await repo.get_show_by_id(ids[500002])
         assert (b.next_episode_air_date, b.next_episode_season, b.next_episode_number) == ("2026-10-15", 2, 7)
-        assert await repo.get_episodes(ids[500003]) == []
+        assert await repo.get_episodes(ids[500003]) == []  # it has a list of its own: the entry is not stored as one
         assert (await repo.get_show_by_id(ids[500003])).next_episode_air_date is None
+        assert await repo.get_state("calendar_checked_at")  # both files were read: the calendar covers the lists
     finally:
         await client.aclose()
         await repo.close()

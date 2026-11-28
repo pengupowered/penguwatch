@@ -71,6 +71,7 @@ def _strip_secrets(path: str) -> None:
     webhooks' addresses and signing secrets) are not in the database at all: they live in secrets.json next to it
     (penguwatch.secrets), which this download never includes; `penguwatch backup` copies it (the private full
     backup). The settings tables hold no secret, so they stay in the download."""
+    # Direct SQL on purpose (D12): this edits a throwaway copy of the file with its own connection, never the live one.
     conn = sqlite3.connect(path)
     try:
         marks = ",".join("?" * len(SECRET_STATE_KEYS))
@@ -84,6 +85,7 @@ def _strip_secrets(path: str) -> None:
 
 def _snapshot(db_path: str, target: str) -> None:
     """VACUUM INTO on its own short-lived connection: WAL readers do not block the app's connection (or it them)."""
+    # Direct SQL on purpose (D12): VACUUM INTO needs a connection of its own, outside the repository's write lock.
     conn = sqlite3.connect(db_path, timeout=30)
     try:
         conn.execute("VACUUM INTO ?", (target,))

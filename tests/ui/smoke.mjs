@@ -59,7 +59,12 @@ const panelRank = (m) => (m.subject.startsWith("panel:") ? panelIds.indexOf(m.su
 modules.sort((a, b) => rank(a) - rank(b) || panelRank(a) - panelRank(b) || a.file.localeCompare(b.file));
 
 // ---- run ----
-const todoOf = (m) => m.steps.filter(([, , o]) => (o?.variants ?? m.variants ?? ["demo"]).includes(variant) && !(firefox && o?.chromiumOnly));
+// PENGUWATCH_SMOKE_ONLY=<text>: run only the steps whose label ("<subject>: <name>") contains the text (to repeat one step; docs/development.md).
+// PENGUWATCH_SMOKE_THROTTLE=<n>: Chromium runs n times slower (CDP CPU throttling), to reproduce what a loaded machine does.
+const only = process.env.PENGUWATCH_SMOKE_ONLY ?? "";
+const throttle = Number(process.env.PENGUWATCH_SMOKE_THROTTLE ?? 1);
+if (throttle > 1 && !firefox) await (await page.createCDPSession()).send("Emulation.setCPUThrottlingRate", { rate: throttle });
+const todoOf = (m) => m.steps.filter(([n, , o]) => (o?.variants ?? m.variants ?? ["demo"]).includes(variant) && !(firefox && o?.chromiumOnly) && `${m.subject}: ${n}`.includes(only));
 const mine = modules.filter((m) => (!firefox || FIREFOX_FILES.includes(m.file)) && todoOf(m).length);
 const skipped = firefox ? mine.flatMap((m) => m.steps.filter(([, , o]) => o?.chromiumOnly).map(([n, , o]) => `${m.subject}: ${n} (not in Firefox: ${o.chromiumOnly})`)) : [];
 const fileMs = {};

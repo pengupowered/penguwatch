@@ -2,7 +2,8 @@
 
 Every tab lives in its own folder, web/static/panels/<id>/, with
   panel.json   its manifest: order (its place in the tab bar), title, short (the phone label), icon (a sprite name),
-               route (the #/<route> address), key (the "g <key>" shortcut) and bar (true: on the phone's bottom bar)
+               route (the #/<route> address) and key (the "g <key>" shortcut). Which tabs are on the phone's bottom
+               bar is the setting display.phone_tabs, not a manifest field
   panel.html   its markup: exactly one <section id="<id>-tab" data-panel="<id>">
   panel.js     its module (default export {id, mount()})
   *.css        its styles; any other *.html is a dialog the tab owns (included outside <main>)
@@ -42,7 +43,6 @@ class Part:
     icon: str = ""
     route: str = ""
     key: str = ""
-    bar: bool = False
 
     @property
     def tab(self) -> str:
@@ -88,7 +88,7 @@ def discover(static: Path = STATIC_DIR) -> Ui:
             css=tuple(_rel(p, static) for p in sorted(folder.glob("*.css"))),
             module=_rel(folder / "panel.js", static),
             title=manifest["title"], short=manifest.get("short", manifest["title"]), icon=manifest["icon"],
-            route=manifest.get("route", folder.name), key=manifest.get("key", ""), bar=bool(manifest.get("bar"))))
+            route=manifest.get("route", folder.name), key=manifest.get("key", "")))
     panels.sort(key=lambda p: (p.order, p.id))
     dialogs = []
     for folder in _folders(static / "dialogs"):

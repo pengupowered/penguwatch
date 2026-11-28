@@ -8,8 +8,8 @@ import httpx
 import pytest
 import respx
 
+from penguwatch import clock
 from penguwatch.sync import push
-from penguwatch.sync.enrich import _iso, _utcnow
 from penguwatch.sync.worker import worker_step
 from tests.test_outbox_batching import HIST, ep, env, queue, sids  # noqa: F401  (env is a fixture)
 
@@ -33,7 +33,7 @@ async def queue_long_outbox(repo):
         await queue(repo, "history_add", sid, ep(sid), approved=False)
     first = await queue(repo, "history_add", 2001, ep(2001, 1))
     await queue(repo, "history_add", 2001, ep(2001, 2))
-    await repo.fail_outbox(first, "503", _iso(_utcnow() + timedelta(hours=1)))
+    await repo.fail_outbox(first, "503", clock.iso(clock.utc_now() + timedelta(hours=1)))
 
 
 @pytest.mark.asyncio
@@ -100,7 +100,7 @@ async def test_hold_points_are_read_again_every_round(env):  # noqa: F811
 
     async def holds_after_a_failure_elsewhere(driver):
         if reads:  # between the rounds title 900's older row fails (as a delivery by another path could)
-            await repo.fail_outbox(older, "503", _iso(_utcnow() + timedelta(hours=1)))
+            await repo.fail_outbox(older, "503", clock.iso(clock.utc_now() + timedelta(hours=1)))
         reads.append(1)
         return await original(driver)
     repo.outbox_hold_points = holds_after_a_failure_elsewhere

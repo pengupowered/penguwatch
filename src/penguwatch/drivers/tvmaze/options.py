@@ -10,3 +10,6 @@ class TvmazeOptions(BaseModel):
     timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     # How many library titles the schedule checks per run (one request each)
     schedule_max_titles: int = Field(default=60, ge=1, le=500)
+    # The largest answer to an episode-list request that is read, in MB after decompression. A reply needs about 8
+    # times its size in memory to be parsed; over the limit the stored list is kept
+    max_episode_list_reply_mb: int = Field(default=64, ge=1, le=1024)

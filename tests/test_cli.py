@@ -102,3 +102,24 @@ def test_serve_sets_the_variables_the_app_reads_and_starts_it(tmp_path, monkeypa
     assert os.environ["PENGUWATCH_PORT"] == "9400" and os.environ["PENGUWATCH_HOST"] == "127.0.0.1"
     for name in ("PENGUWATCH_CONFIG", "PENGUWATCH_DATA", "PENGUWATCH_DB_PATH", "PENGUWATCH_HOST", "PENGUWATCH_PORT"):
         monkeypatch.delenv(name, raising=False)
+
+
+def test_serve_makes_an_existing_open_data_folder_private(tmp_path, monkeypatch):
+    """S14: the container image creates /app/data as 0755; the docs promise 0700."""
+    import os
+    import stat
+    import penguwatch.main as app_main
+    monkeypatch.setattr(app_main, "main", lambda: None)
+    for name in ("PENGUWATCH_CONFIG", "PENGUWATCH_DATA", "PENGUWATCH_DB_PATH", "PENGUWATCH_HOST", "PENGUWATCH_PORT"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    folder = tmp_path / "d"
+    folder.mkdir(mode=0o755)
+    folder.chmod(0o755)
+    assert cli.main(["serve", "--data-dir", str(folder), "--port", "9401"]) == 0
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    from penguwatch import paths
+    assert paths.tighten_data_dir(folder) is False  # already private
+    assert paths.tighten_data_dir(tmp_path / "missing") is False
+    for name in ("PENGUWATCH_CONFIG", "PENGUWATCH_DATA", "PENGUWATCH_DB_PATH", "PENGUWATCH_HOST", "PENGUWATCH_PORT"):
+        monkeypatch.delenv(name, raising=False)

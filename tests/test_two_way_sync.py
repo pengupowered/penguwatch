@@ -7,8 +7,7 @@ import pytest
 import respx
 import httpx
 
-from penguwatch.db.repository import DatabaseRepository
-from penguwatch.models import ServiceConfig, ShowStatus, Priority, MediaType
+from penguwatch.models import ShowStatus, Priority, MediaType
 from penguwatch.drivers.simkl.client import SimklClient, SIMKL_BASE_URL
 from tests.simkl_helpers import simkl_engine
 from penguwatch.drivers.simkl.payloads import build as simkl_body
@@ -53,16 +52,9 @@ EPISODES = [
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "sync.db"))
-    await repo.initialize([ServiceConfig(id="apple_tv", name="Apple TV+", monthly_cost=9.99, aliases=["Apple TV+"])])
-    client = SimklClient(client_id="cid", access_token="tok")
-    client.retry_base_delay = 0
-    sync = simkl_engine(client, repo)
-    await repo.set_state("sync_review_mode", "off")  # these tests cover auto-sync; review mode is tested separately
-    yield repo, client, sync
-    await client.aclose()
-    await repo.close()
+async def env(make_sync_env):
+    # these tests cover auto-sync; review mode is tested separately
+    return await make_sync_env("sync.db", review_mode="off")
 
 
 def mock_reads(activities=ACTIVITIES_1, shows=None, movies=None):
@@ -245,16 +237,13 @@ async def test_revoked_token_reported(env):
 
 
 @pytest.mark.asyncio
-async def test_season_step_without_episode_list_uses_estimate(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "s.db"))
-    await repo.initialize([])
+async def test_season_step_without_episode_list_uses_estimate(repo):
     sync = simkl_engine(SimklClient(client_id=""), repo)
     from penguwatch.models import Show
     sid = await repo.upsert_show(Show(title="Local Show", total_episodes=25, aired_episodes=25))
     assert (await sync.step_season(sid, 1)).watched_episodes == 10
     assert (await sync.step_season(sid, 2)).watched_episodes == 25
     assert (await sync.step_season(sid, -1)).watched_episodes == 20
-    await repo.close()
 
 
 @pytest.mark.asyncio

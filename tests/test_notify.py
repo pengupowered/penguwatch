@@ -7,7 +7,6 @@ import pytest
 import respx
 
 from penguwatch.config import OptimizerConfig
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import Show, ServiceConfig, ShowStatus
 from penguwatch import notify
 from penguwatch.notify import Event, Notifier, build_events, deliver_new
@@ -21,15 +20,13 @@ def unguarded_transport(monkeypatch):
 
 
 @pytest.fixture
-async def env(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "n.db"))
+async def env(make_repo):
     renew_in_2 = date.today() + timedelta(days=2)
-    await repo.initialize([
+    repo = await make_repo("n.db", [
         ServiceConfig(id="idle", name="Idle+", monthly_cost=8.0, is_active=True, renewal_date=renew_in_2.isoformat()),
         ServiceConfig(id="live", name="Live+", monthly_cost=10.0, is_active=True),
     ])
-    yield repo, SubscriptionOptimizer(repository=repo, config=OptimizerConfig())
-    await repo.close()
+    return repo, SubscriptionOptimizer(repository=repo, config=OptimizerConfig())
 
 
 @pytest.mark.asyncio
@@ -78,3 +75,67 @@ async def test_failed_delivery_is_retried_next_time(env):
 def test_not_enabled_without_http_url():
     assert not Notifier("").enabled and not Notifier("ntfy.sh/topic").enabled
     assert Notifier("https://ntfy.sh/topic").enabled
+
+
+def _stacked_gzip(megabytes: int) -> bytes:
+    import gzip
+    import zlib
+    c = zlib.compressobj(9, zlib.DEFLATED, 31)
+    inner = b"".join(c.compress(b"\0" * (1 << 20)) for _ in range(megabytes)) + c.flush()
+    return gzip.compress(inner, 9)
+
+
+class _RawStream(httpx.AsyncByteStream):
+    """The bytes as a socket delivers them (httpx's `content=` would inflate a Content-Encoding body while building the
+    response, before the client under test sees a byte)."""
+
+    def __init__(self, data: bytes):
+        self.data = data
+
+    async def __aiter__(self):
+        yield self.data
+
+
+@pytest.mark.asyncio
+async def test_a_stacked_gzip_reply_is_never_inflated_and_the_status_is_reported():
+    """S2: a few KB of `Content-Encoding: gzip, gzip` inflated to GBs in the old client and killed the container."""
+    import tracemalloc
+    body = _stacked_gzip(400)  # ~400 MB when inflated; a few hundred bytes on the wire
+    assert len(body) < 4_000
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["accept_encoding"] = request.headers.get("accept-encoding")
+        return httpx.Response(200, headers={"content-encoding": "gzip, gzip"}, stream=_RawStream(body))
+
+    tracemalloc.start()
+    try:
+        await Notifier("https://ntfy.example/topic", transport=httpx.MockTransport(handler)).send(
+            Event(key="t", title="t", message="m"))
+        peak = tracemalloc.get_traced_memory()[1]
+        failing = Notifier("https://hook.example/h", "webhook", transport=httpx.MockTransport(
+            lambda r: httpx.Response(503, headers={"content-encoding": "gzip, gzip"}, stream=_RawStream(body))))
+        with pytest.raises(httpx.HTTPStatusError) as err:
+            await failing.send(Event(key="t", title="t", message="m"))
+        peak = max(peak, tracemalloc.get_traced_memory()[1])
+    finally:
+        tracemalloc.stop()
+    assert err.value.response.status_code == 503  # the status is still reported
+    assert peak < 20_000_000, peak
+    assert seen["accept_encoding"] == "identity"
+
+
+@pytest.mark.asyncio
+async def test_a_receiver_that_never_finishes_answering_is_cut_off_by_one_deadline():
+    import asyncio
+    import time
+
+    class Stalling(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            await asyncio.sleep(30)  # per-read timeouts alone would never fire here
+
+    notifier = Notifier("https://ntfy.example/topic", timeout=0.2, transport=Stalling())
+    start = time.perf_counter()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(notifier.send(Event(key="t", title="t", message="m")), 5)
+    assert time.perf_counter() - start < 2  # our deadline (0.2 s), not the test's 5 s

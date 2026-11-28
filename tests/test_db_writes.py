@@ -16,14 +16,6 @@ from penguwatch.models import Show, ShowStatus
 from tests.test_api import setup_test_app  # noqa: F401  (fixture)
 
 
-@pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "writes.db"))
-    await r.initialize([])
-    yield r
-    await r.close()
-
-
 class Boom(Exception):
     pass
 
@@ -47,7 +39,7 @@ async def test_failed_write_rolls_back_without_touching_a_concurrent_write(repo,
     await asyncio.sleep(0.05)
     assert not task_b.done(), "B must wait for A's transaction instead of committing it"
     # an independent connection sees nothing of A (nothing was committed) and nothing of B yet
-    other = sqlite3.connect(tmp_path / "writes.db")
+    other = sqlite3.connect(repo.db_path)
     assert other.execute("SELECT key FROM app_state WHERE key IN ('a1', 'a2', 'b')").fetchall() == []
     a_may_continue.set()
     with pytest.raises(Boom):
@@ -234,7 +226,8 @@ async def test_tidy_does_not_query_episodes_per_show(repo):
     finally:
         await db.set_trace_callback(None)
     assert len(result["returning"]) == 25
-    episode_queries = [s for s in statements if "FROM episodes" in s]
+    # the library's own queries carry an "is it out" subquery on episodes; this counts reads of the episodes table
+    episode_queries = [s for s in statements if "FROM episodes" in s and "fe.show_id" not in s and "oe.show_id" not in s]
     assert 1 <= len(episode_queries) <= 2, f"{len(episode_queries)} episode queries"
 
 

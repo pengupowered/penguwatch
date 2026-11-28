@@ -332,6 +332,48 @@ export const steps = [
     await pickLook("");
   }],
 
+  ["Phone tab bar: set to Up Next, Library, Air Schedule in the Settings tab, the phone's bar follows that order and More lists the rest; the desktop strip is unchanged; Reset to default brings the old bar back", async ({ click, eq, goTab, ok, page, phone, sticksOut, tabsOf, until, waitSome }) => {
+    const ROW = '.set-row[data-key="display.phone_tabs"]';
+    const picked = () => page.$$eval(`${ROW} .set-order li > span`, (els) => els.map((e) => e.textContent.trim()).join(", "));
+    const revision = () => page.$eval("#settings-meta", (e) => Number((/revision (\d+)/.exec(e.textContent) || [0, 0])[1]));
+    const save = async () => {   // saved = the store's revision went up and nothing is left in the draft
+      const before = await revision();
+      await until(() => !document.getElementById("settings-save").disabled);
+      await click("#settings-save");
+      await until((n) => Number((/revision (\d+)/.exec(document.getElementById("settings-meta").textContent) || [0, 0])[1]) > n && document.getElementById("settings-save").disabled, before);
+    };
+    await goTab("settings");
+    await waitSome(ROW, 1);
+    eq("the default is today's bar", await picked(), "Up Next, Optimizer, Library");
+    await click(`${ROW} [data-op="remove"][data-name="optimizer"]`);
+    await page.select(`${ROW} select[data-add]`, "schedule");
+    eq("the pick after the edit", await picked(), "Up Next, Library, Air Schedule");
+    await page.select(`${ROW} select[data-add]`, "pick");
+    eq("a fourth is allowed", await picked(), "Up Next, Library, Air Schedule, Tonight's Pick");
+    await click(`${ROW} [data-op="remove"][data-name="pick"]`);
+    await save();
+    const order = () => page.$$eval(".nav-btn[data-bar]", (els) => els.sort((a, b) => Number(a.dataset.bar) - Number(b.dataset.bar)).map((b) => b.dataset.route).join());
+    const visual = () => page.$$eval("#tabs .nav-btn, #nav-more", (els) => els.filter((e) => e.getBoundingClientRect().width > 0).sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left).map((e) => e.dataset.route || "more").join());
+    const before = (await tabsOf()).map((t) => t.route).join();
+    await phone(async () => {
+      eq("the bar's tabs (the page was reloaded by the phone switch)", await order(), "upnext,library,schedule");
+      eq("the bar, left to right, then More", await visual(), "upnext,library,schedule,more");
+      await click("#nav-more");
+      await until(() => !document.getElementById("more-sheet").hidden);
+      const more = await page.$$eval("#more-list .more-item", (els) => els.map((e) => e.dataset.moreTab.replace(/-tab$/, "")));
+      ok("More lists the others and not the ones on the bar", more.length === before.split(",").length - 3 && !more.some((m) => ["upnext", "watchlist", "calendar"].includes(m)));
+      await click("#nav-more");
+      eq("sticks out", (await sticksOut()).join(" | "), "");
+    });
+    eq("the desktop strip keeps the tab order", (await tabsOf()).map((t) => t.route).join(), before);
+    ok("no bottom bar at 1440 px", await page.$eval("#tabs", (t) => getComputedStyle(t).position !== "fixed"));
+    await goTab("settings");
+    await waitSome(ROW, 1);
+    await click(`${ROW} [data-action=settings-reset]`);
+    await save();
+    await phone(async () => { eq("the old bar is back", await visual(), "upnext,optimizer,library,more"); });
+  }],
+
   ["no console errors, page errors or failed requests came from the tab", async (ctx) => {
     const { eq, problems } = ctx;
     eq("problems so far", problems.join(" | "), "");
@@ -383,6 +425,35 @@ export const steps = [
     const item = state.lists.webhooks.items.find((i) => i.id === "imported");
     eq("the server no longer reads the variable", JSON.stringify([item.secret_env, item.secret_file, state.secrets["webhook.imported.secret"].source]), JSON.stringify([null, null, null]));
   }, { variants: ["pinned"] }],
+
+  // The app under test has no token (or a long one), so the page is shown a /api/settings with a short one.
+  ["a short access token is warned about, with how to make a better one", async ({ eq, goTab, ok, page, text, until, waitSome }) => {
+    await goTab("system");
+    await page.evaluate(() => {
+      window.__fetch0 = window.fetch;
+      window.fetch = async (url, opts) => {
+        const res = await window.__fetch0(url, opts);
+        if (String(url) !== "/api/settings") return res;
+        const d = await res.json();
+        return new Response(JSON.stringify({ ...d, token_set: true, short_token: true, about: { ...d.about, token_set: true } }),
+          { status: 200, headers: { "Content-Type": "application/json" } });
+      };
+    });
+    try {
+      await goTab("settings");
+      await waitSome(".set-sec", 8);
+      await until(() => document.querySelector('#settings-banner [data-banner="short-token"]'));
+      const banner = (await text("#settings-banner")).replace(/\s+/g, " ");
+      ok("it says the token is short and what to use", /The access token is short: use 20 or more random characters for PENGUWATCH_ACCESS_TOKEN, for example the output of openssl rand -hex 24\./.test(banner));
+      eq("and not that there is no token", await page.$('#settings-banner [data-banner="no-token"]'), null);
+    } finally {
+      await page.evaluate(() => { window.fetch = window.__fetch0; });
+    }
+    await goTab("system");
+    await goTab("settings");
+    await waitSome(".set-sec", 8);
+    ok("with no token it is the no-token warning again", /No access token set/.test(await text("#settings-banner")));
+  }],
 
   ["with an access token the no-token warning is gone", async ({ goTab, eq, waitSome, page }) => {
     await goTab("settings");

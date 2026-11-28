@@ -42,6 +42,14 @@ def test_both_compose_files_run_with_a_read_only_root_and_no_privileges(name):
     assert any(v.startswith("penguwatch_data:/app/data") for v in service["volumes"])
 
 
+@pytest.mark.parametrize("name", ["docker-compose.yml", "compose.release.yaml"])
+def test_both_compose_files_cap_memory_at_1_5_gb_with_no_swap_and_the_owner_can_change_it(name):
+    """The System tab's Memory tile reads this cap from the container's cgroup. memswap_limit equal to mem_limit is "no
+    swap" for docker compose; podman-compose 1.0.6 passes only mem_limit (-m) and ignores memswap_limit."""
+    service = _service(name)
+    assert service["mem_limit"] == service["memswap_limit"] == "${PENGUWATCH_MEMORY_LIMIT:-1536m}"
+
+
 def test_release_compose_passes_the_same_environment_as_the_build_compose():
     assert _service("compose.release.yaml")["environment"] == _service("docker-compose.yml")["environment"]
 

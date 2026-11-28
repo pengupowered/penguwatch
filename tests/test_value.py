@@ -5,7 +5,6 @@ from datetime import date, datetime, timedelta, timezone
 import pytest
 
 from penguwatch.config import OptimizerConfig
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import Show, ServiceConfig, ShowStatus
 from penguwatch.optimizer.engine import SubscriptionOptimizer, next_renewal
 
@@ -21,10 +20,9 @@ def test_next_renewal_from_day_and_date():
 
 
 @pytest.mark.asyncio
-async def test_value_verdicts(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "value.db"))
+async def test_value_verdicts(make_repo):
     renewal_day = (date.today() + timedelta(days=40)).day
-    await repo.initialize([
+    repo = await make_repo("value.db", [
         ServiceConfig(id="used", name="Used+", monthly_cost=10.0, is_active=True, renewal_day=min(28, renewal_day)),
         ServiceConfig(id="idle", name="Idle+", monthly_cost=8.0, is_active=True),
         ServiceConfig(id="off", name="Off+", monthly_cost=12.0, is_active=False),
@@ -53,16 +51,12 @@ async def test_value_verdicts(tmp_path):
     assert off.verdict is None  # inactive services get no cancel verdict
     assert plan.unused_monthly_cost == 8.0
     assert any(a.startswith("Unused:") for a in plan.rotation_advice)
-    await repo.close()
 
 
 @pytest.mark.asyncio
-async def test_plan_with_no_services_does_not_crash(tmp_path):
-    repo = DatabaseRepository(str(tmp_path / "empty.db"))
-    await repo.initialize([])
+async def test_plan_with_no_services_does_not_crash(repo):
     plan = await SubscriptionOptimizer(repository=repo, config=OptimizerConfig()).calculate_plan()
     assert plan.service_rankings == []
-    await repo.close()
 
 
 @pytest.mark.asyncio
@@ -76,11 +70,10 @@ async def test_progress_delta_is_bounded():
 
 
 @pytest.mark.asyncio
-async def test_huge_backlog_does_not_dominate_ranking(tmp_path):
+async def test_huge_backlog_does_not_dominate_ranking(make_repo):
     from penguwatch.models import Priority
 
-    repo = DatabaseRepository(str(tmp_path / "cap.db"))
-    await repo.initialize([
+    repo = await make_repo("cap.db", [
         ServiceConfig(id="longrunner", name="LongRunner+", monthly_cost=8.0),
         ServiceConfig(id="bingeable", name="Bingeable+", monthly_cost=8.0),
     ])
@@ -94,4 +87,3 @@ async def test_huge_backlog_does_not_dominate_ranking(tmp_path):
     plan = await SubscriptionOptimizer(repository=repo, config=OptimizerConfig()).calculate_plan()
     scores = {r.service_id: r.binge_score for r in plan.service_rankings}
     assert plan.service_rankings[0].service_id == "bingeable", scores
-    await repo.close()

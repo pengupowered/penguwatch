@@ -7,10 +7,22 @@ TVmaze's data is CC BY-SA 4.0 and must be credited: `attribution` is what to sho
 
 This module stays light (the registry imports it): `build` imports the parts that talk to TVmaze."""
 
+import dataclasses
 from typing import Any, ClassVar, FrozenSet, Mapping, Tuple
 
 from penguwatch.drivers.base import Attribution, BuiltinRatingSource, Capability, DriverSetting
 from penguwatch.drivers.tvmaze.options import TvmazeOptions
+
+
+MEMORY_NOTE = (" A reply needs about 8 times its size in memory and the container is capped at 1.5 GB by default, so a "
+               "limit above about 150 MB needs a bigger memory cap.")
+
+
+def _sized(row: DriverSetting) -> DriverSetting:
+    """A size-limit row says what the limit costs in memory (the page allows up to 1024 MB; the container may not)."""
+    return dataclasses.replace(row, effect=row.effect.replace(" A reply needs about 8 times its size in memory to read.", "")
+                               .replace(" A reply needs about 8 times its size in memory", "") + MEMORY_NOTE) \
+        if row.unit == "MB" else row
 
 
 class TvmazeDriver:
@@ -26,10 +38,13 @@ class TvmazeDriver:
     health_url: ClassVar[str] = "https://api.tvmaze.com/"  # what `penguwatch doctor` checks is reachable
     attribution: ClassVar[Attribution] = Attribution(text="TV data from TVmaze", url="https://www.tvmaze.com")
     # The Settings tab (Advanced, group "TVmaze"); the client is built once with the last three
-    settings: ClassVar[Tuple[DriverSetting, ...]] = (
+    settings: ClassVar[Tuple[DriverSetting, ...]] = tuple(_sized(row) for row in (
         DriverSetting("schedule_max_titles", "advanced", "Titles checked per schedule run",
                       "How many library titles the TVmaze schedule looks up each run (one request each).",
                       unit="titles"),
+        DriverSetting("max_episode_list_reply_mb", "advanced", "Largest episode list reply",
+                      "The most a TVmaze episode list may be, after decompression. A reply needs about 8 times its size "
+                      "in memory to read, so a bigger one is refused and the stored list kept.", unit="MB"),
         DriverSetting("rate_limit_calls", "advanced", "Requests per window",
                       "TVmaze allows at least 20 per 10 seconds per address; stay a little under.", unit="requests",
                       live=False),
@@ -37,11 +52,12 @@ class TvmazeDriver:
                       unit="s", live=False),
         DriverSetting("timeout_seconds", "advanced", "Request timeout",
                       "A TVmaze request without an answer in this time fails.", unit="s", live=False),
-    )
+    ))
     not_on_page: ClassVar[Mapping[str, str]] = {}
     # 0.15 / 80aebed defaults (frozen)
     legacy_defaults: ClassVar[Mapping[str, Any]] = {
         "schedule_max_titles": 60, "rate_limit_calls": 18, "rate_window_seconds": 10.0, "timeout_seconds": 20.0,
+        "max_episode_list_reply_mb": 64,
     }
 
     @classmethod

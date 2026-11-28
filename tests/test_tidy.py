@@ -91,7 +91,7 @@ def test_extract_sequels_direct_only():
         {"title": "A", "year": 2020, "anime_type": "tv", "relation_type": "prequel", "is_direct": True, "ids": {"simkl": 3}},
     ]}
     from penguwatch.drivers.simkl.mapper import extract_sequels
-    from penguwatch.sync.titles import sequel_record
+    from penguwatch.neutral.titles import sequel_record
     out = [sequel_record(r) for r in extract_sequels(rels)]
     assert [o["ids"] for o in out] == [{"simkl": 1}] and out[0]["title"] == "A S2"
 
@@ -113,3 +113,33 @@ async def test_stale_suggestions_per_show(setup_test_app):
         assert (await repo.get_show_by_id(done)).status == ShowStatus.COMPLETED
         assert (await repo.get_show_by_id(left)).status == ShowStatus.HOLD
         assert (await repo.get_show_by_id(waiting)).status == ShowStatus.WATCHING
+
+
+def test_a_sequel_year_that_is_markup_is_not_kept_by_the_mapper():
+    """S5: SIMKL's relation year was stored as given and rendered into the Tidy dialog without escaping."""
+    from penguwatch.drivers.simkl.mapper import extract_sequels
+    from penguwatch.neutral.titles import sequel_record
+    rels = {"relations": [
+        {"title": "A", "year": '<img src=https://x/?', "anime_type": "tv", "relation_type": "sequel", "is_direct": True, "ids": {"simkl": 1}},
+        {"title": "B", "year": "2026", "anime_type": "tv", "relation_type": "sequel", "is_direct": True, "ids": {"simkl": 2}},
+        {"title": "C", "year": 2027, "anime_type": "tv", "relation_type": "sequel", "is_direct": True, "ids": {"simkl": 3}},
+    ]}
+    assert [sequel_record(r)["year"] for r in extract_sequels(rels)] == [None, 2026, 2027]
+
+
+@pytest.mark.asyncio
+async def test_the_tidy_view_returns_a_cleaned_sequel_year_never_the_stored_text(setup_test_app):
+    """S5: rows stored before the mapper fix can still hold markup; the view must not hand it on."""
+    import json
+    from penguwatch.models import MediaType
+    repo = setup_test_app
+    sid = await repo.upsert_show(Show(title="Parent", ids={"simkl": 801}, media_type=MediaType.ANIME, status=ShowStatus.COMPLETED))
+    await repo.update_show_fields(sid, {"sequels_json": json.dumps([
+        {"ids": {"simkl": 802}, "title": "Evil", "year": "<img src=x onerror=1>"},
+        {"ids": {"simkl": 803}, "title": "Text digits", "year": "2001"},
+    ])})
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+        tidy = (await ac.get("/api/tidy")).json()
+    years = {r["sequel"]["title"]: r["sequel"]["year"] for r in tidy["returning"] if r["kind"] == "sequel"}
+    assert years == {"Evil": None, "Text digits": 2001}
+    assert "<img" not in json.dumps(tidy)

@@ -37,6 +37,19 @@ const card = (title, sub, body, ic) => `
     ${body}
   </div>`;
 
+// Memory: what the container uses against its cap (d.memory, from the cgroup), with a bar that turns amber from 75 % and
+// red from 90 %, and the words for it (never colour alone). Without a cap, or outside a container: the value and "no cap".
+function memoryTile(d) {
+  const m = d.memory || { used_bytes: d.rss_bytes, limit_bytes: null, peak_bytes: null, source: "process" };
+  const peak = m.peak_bytes ? ` · peak ${fmtBytes(m.peak_bytes)}` : "";
+  if (!m.limit_bytes) return tile("Memory", fmtBytes(m.used_bytes), `no cap${peak}`);
+  const pct = Math.round((m.used_bytes / m.limit_bytes) * 100);
+  const level = pct >= 90 ? "crit" : pct >= 75 ? "warn" : "";
+  const note = level === "crit" ? " · very close to the cap" : level === "warn" ? " · close to the cap" : "";
+  const bar = `<span class="bar mem-bar" role="img" aria-label="${pct}% of the cap used"><span class="bar-track"><span class="bar-fill ${level}" data-w="${Math.min(100, Math.max(2, pct))}"></span></span></span>`;
+  return tile("Memory", `${fmtBytes(m.used_bytes)} of ${fmtBytes(m.limit_bytes)}`, `<span class="mem-sub">${bar}<span class="mem-note" data-level="${level}">${pct}% of the container's cap${peak}${note}</span></span>`);
+}
+
 function syncChip(s) {
   if (s.remote === false) return chip("ok", "Local only");
   if (!s.authenticated) return chip("idle", "Not connected");
@@ -62,7 +75,7 @@ function webhooksCard(w) {
     return `<tr>
       <th scope="row">${esc(h.name)}<div class="muted fine">${esc(h.host)}${h.signed ? "" : " (unsigned)"}</div></th>
       <td>${chip(kind, word)}</td>
-      <td class="num">${h.delivered}</td><td class="num">${h.failed}</td><td class="num">${h.dropped}</td><td class="num">${h.queued}</td>
+      <td class="num">${esc(h.delivered)}</td><td class="num">${esc(h.failed)}</td><td class="num">${esc(h.dropped)}</td><td class="num">${esc(h.queued)}</td>
       <td>${esc(h.last_success_at ? ago(h.last_success_at) : "never")}</td>
       <td class="sys-err" title="${esc(h.disabled_reason || h.last_error || "")}">${esc(h.disabled_reason || h.last_error || "")}</td>
       <td>${h.state === "disabled" ? "" : `<button type="button" class="btn sm outline" data-action="webhook-test" data-name="${esc(h.name)}">Test</button>`}</td>
@@ -70,6 +83,21 @@ function webhooksCard(w) {
   }).join("");
   const body = `<div class="panel-b flush"><div class="table-wrap"><table class="tbl"><thead><tr><th>Webhook</th><th>State</th><th class="num">Delivered</th><th class="num">Failed</th><th class="num">Dropped</th><th class="num">Queued</th><th>Last delivered</th><th>Last error</th><th></th></tr></thead><tbody>${rows}</tbody></table></div></div>`;
   return card("Event webhooks", "the address and secret are never shown", body, "link");
+}
+
+// Replies a driver refused as over its size limit (newest first; an entry goes when that call works again). No card when
+// there are none.
+function tooLargeCard(list) {
+  if (!list || !list.length) return "";
+  const rows = list.map((r) => `<tr>
+      <td>${esc(ago(r.at))}</td>
+      <td>${esc(r.service)}: ${esc(r.what)}</td>
+      <td>${r.title ? esc(r.title) : "—"}</td>
+      <td class="num">${fmtBytes(r.limit_bytes)}</td>
+      <td>${r.setting_label ? `Raise <q>${esc(r.setting_label)}</q> in Settings \u2192 Advanced \u2192 ${esc(r.service)}` : "No setting: a fixed limit"}</td>
+    </tr>`).join("");
+  return card("Replies over the limit", "answers PenguWatch did not read because they were too large; the last 20",
+    `<div class="panel-b flush"><div class="table-wrap"><table class="tbl"><thead><tr><th>When</th><th>Call</th><th>Title</th><th class="num">Limit</th><th>What to do</th></tr></thead><tbody>${rows}</tbody></table></div></div>`, "warn");
 }
 
 function render(d) {
@@ -83,6 +111,10 @@ function render(d) {
     ? `<div class="result st-warn">${icon("warn")}<span><b>No access token set.</b> Anyone who can reach this port can read and change the library and its account link. Set <code>PENGUWATCH_ACCESS_TOKEN</code> if it's reachable beyond this PC.</span></div>`
     : "";
 
+  const shortToken = d.security && d.security.auth_required && d.security.short_token
+    ? `<div class="result st-warn">${icon("warn")}<span><b>The access token is short.</b> Use 20 or more random characters for <code>PENGUWATCH_ACCESS_TOKEN</code>, for example the output of <code>openssl rand -hex 24</code>.</span></div>`
+    : "";
+
   const setupWarn = (d.warnings || []).map((w) => `<div class="result st-warn">${icon("warn")}<span>${esc(w)}</span></div>`).join("");
 
   const history = (s.history || []).slice(0, 10).map((h) => {
@@ -92,39 +124,40 @@ function render(d) {
       <td>${esc(h.trigger || "")}</td>
       <td>${chip(ok ? "ok" : h.status === "skipped" ? "idle" : "bad", h.status || "?")}</td>
       <td>${esc(h.mode || "—")}</td>
-      <td class="num">${h.pushed ?? "—"}</td>
-      <td class="num">${h.updated ?? "—"}</td>
-      <td class="num">${h.duration_s != null ? h.duration_s + "s" : "—"}</td>
+      <td class="num">${esc(h.pushed ?? "—")}</td>
+      <td class="num">${esc(h.updated ?? "—")}</td>
+      <td class="num">${h.duration_s != null ? esc(h.duration_s) + "s" : "—"}</td>
       <td class="sys-err">${esc(h.error || "")}</td>
     </tr>`;
   }).join("") || `<tr><td colspan="8" class="muted">No sync has run since the container started.</td></tr>`;
 
   const routes = d.http.routes.map((r) => `<tr>
       <th scope="row"><code>${esc(r.route)}</code></th>
-      <td class="num">${r.count}</td>
-      <td class="num">${r.p50_ms} ms</td>
-      <td><div class="bar"><div class="bar-track"><div class="bar-fill" data-w="${Math.max(3, Math.round((r.p95_ms / maxP95) * 100))}"></div></div><span>${r.p95_ms} ms</span></div></td>
-      <td class="num">${r.max_ms} ms</td>
+      <td class="num">${esc(r.count)}</td>
+      <td class="num">${esc(r.p50_ms)} ms</td>
+      <td><div class="bar"><div class="bar-track"><div class="bar-fill" data-w="${Math.max(3, Math.round((r.p95_ms / maxP95) * 100))}"></div></div><span>${esc(r.p95_ms)} ms</span></div></td>
+      <td class="num">${esc(r.max_ms)} ms</td>
       <td class="num">${r.errors ? chip("bad", String(r.errors)) : "0"}</td>
     </tr>`).join("") || `<tr><td colspan="6" class="muted">No requests yet.</td></tr>`;
 
   const ups = Object.entries(upstream).map(([name, u]) => `<tr>
       <th scope="row">${esc(name.toUpperCase())}</th>
-      <td class="num">${u.requests}</td>
+      <td class="num">${esc(u.requests)}</td>
       <td class="num">${u.errors ? chip("warn", String(u.errors)) : "0"}</td>
-      <td class="num">${u.seconds}s</td>
-      <td>${u.last ? `${esc(u.last.endpoint)}: ${u.last.status || "network error"} in ${u.last.ms} ms` : "—"}</td>
+      <td class="num">${esc(u.seconds)}s</td>
+      <td>${u.last ? `${esc(u.last.endpoint)}: ${esc(u.last.status || "network error")} in ${esc(u.last.ms)} ms` : "—"}</td>
     </tr>`).join("") || `<tr><td colspan="5" class="muted">No upstream calls yet.</td></tr>`;
 
   const tbl = (head, body) => `<div class="panel-b flush"><div class="table-wrap"><table class="tbl"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div></div>`;
   const root = document.getElementById("system-container");
   root.innerHTML = `
     ${secWarn}
+    ${shortToken}
     ${setupWarn}
     <div class="panel sys-status-row">
       <div class="sys-status"><span class="sys-status-lbl">${esc(s.label || "Library")} sync</span>${syncChip(s)}</div>
-      <div class="sys-status"><span class="sys-status-lbl">Outbox</span>${(ob.failing || 0) > 0 ? chip("bad", `${ob.failing} failing`) : pending > 0 ? chip("warn", `${pending} pending`) : chip("ok", "empty")}${ob.awaiting ? ` <span class="muted">· ${ob.awaiting} awaiting your approval</span>` : ""}</div>
-      <div class="sys-status"><span class="sys-status-lbl">Server errors</span>${d.http.server_errors ? chip("bad", `${d.http.server_errors} (5xx)`) : chip("ok", "none")}</div>
+      <div class="sys-status"><span class="sys-status-lbl">Outbox</span>${(ob.failing || 0) > 0 ? chip("bad", `${esc(ob.failing)} failing`) : pending > 0 ? chip("warn", `${esc(pending)} pending`) : chip("ok", "empty")}${ob.awaiting ? ` <span class="muted">· ${esc(ob.awaiting)} awaiting your approval</span>` : ""}</div>
+      <div class="sys-status"><span class="sys-status-lbl">Server errors</span>${d.http.server_errors ? chip("bad", `${esc(d.http.server_errors)} (5xx)`) : chip("ok", "none")}</div>
       <div class="sys-status"><span class="sys-status-lbl">Upstream errors</span>${upErr ? chip("warn", String(upErr)) : chip("ok", "none")}</div>
       <div class="sys-status"><span class="sys-status-lbl">Logged</span>${d.logs.error ? chip("bad", `${d.logs.error} errors`) : d.logs.warning ? chip("warn", `${d.logs.warning} warnings`) : chip("ok", "clean")}</div>
     </div>
@@ -132,13 +165,13 @@ function render(d) {
     <div class="tiles">
       ${tile("Version", esc(d.version), `Python ${esc(d.python)}`)}
       ${tile("Uptime", fmtDur(d.uptime_seconds), `since ${new Date(d.started_at * 1000).toLocaleString()}`)}
-      ${tile("Memory", fmtBytes(d.rss_bytes))}
+      ${memoryTile(d)}
       ${tile("Database", fmtBytes(d.database.bytes), `WAL ${fmtBytes(d.database.wal_bytes)}`)}
-      ${tile("Titles", d.database.shows.toLocaleString(), `${d.database.episodes.toLocaleString()} episodes`)}
-      ${tile("Requests", d.http.requests.toLocaleString(), `${d.http.client_errors} client errors · ${d.http.in_flight} in flight`)}
+      ${tile("Titles", d.database.shows.toLocaleString(), `${esc(Number(d.database.episodes).toLocaleString())} episodes`)}
+      ${tile("Requests", d.http.requests.toLocaleString(), `${esc(d.http.client_errors)} client errors · ${esc(d.http.in_flight)} in flight`)}
     </div>
 
-    ${card("Sync history", `last runs since the container started (every ${s.interval_minutes || 30} minutes, plus manual and login runs)`,
+    ${card("Sync history", `last runs since the container started (every ${esc(s.interval_minutes || 30)} minutes, plus manual and login runs)`,
       tbl(`<th>Started</th><th>Trigger</th><th>Result</th><th>Mode</th><th class="num">Pushed</th><th class="num">Updated</th><th class="num">Took</th><th>Error</th>`, history), "history")}
 
     ${card("API latency by route", "slowest first, by 95th percentile over the last 300 requests per route",
@@ -146,6 +179,8 @@ function render(d) {
 
     ${card("Upstream services", "calls this app made to other services",
       tbl(`<th>Service</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Waited</th><th>Last call</th>`, ups), "globe")}
+
+    ${tooLargeCard(d.too_large)}
 
     ${webhooksCard(d.webhooks)}
 

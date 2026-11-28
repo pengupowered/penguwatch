@@ -14,7 +14,7 @@ import { state } from "../../js/state.js";
 import { syncsTo, syncsToLibrary } from "../../js/drivers.js";
 import {
   STATUS_LABELS, customRatingBadges, displayTitle, esc, householdIcon, householdIds, householdShared, householdText, icon, keepOneTicked,
-  mediaIcon, ratingBadges, subtitleHtml, tickedWho, whoToggles,
+  mediaIcon, notOutBadge, ratingBadges, subtitleHtml, tickedWho, whoToggles,
 } from "../../js/util.js";
 
 const RATINGS = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -76,7 +76,7 @@ function progressHtml(show, isMovie, isCompleted, totalAired, watched) {
   const pct = totalAired > 0 ? Math.min(100, Math.round((watched / totalAired) * 100)) : 0;
   if (isMovie) {
     return `<div class="progress-stepper-row">
-           <button class="btn sm ${isCompleted ? "" : "outline"} grow" data-call="toggleMovieWatched" data-args='[${show.id}, ${!isCompleted}]'>
+           <button class="btn sm ${isCompleted ? "" : "outline"} grow" data-call="toggleMovieWatched" data-args='[${Number(show.id)}, ${!isCompleted}]'>
              ${isCompleted ? `${icon("check")}Watched (undo)` : `${icon("film")}Mark watched`}
            </button>
          </div>`;
@@ -91,15 +91,15 @@ function progressHtml(show, isMovie, isCompleted, totalAired, watched) {
         <div class="progress-stepper-row">
           <div class="stepper-cluster" title="Episodes">
             <span class="stepper-cluster-lbl">Ep</span>
-            <button class="btn-step" data-call="updateShowProgress" data-args='[${show.id}, {"episode_delta": -1}]' title="Unmark the last watched episode" aria-label="One episode back">${icon("minus", "sm")}</button>
-            <button class="btn-step btn-step-inc" data-call="updateShowProgress" data-args='[${show.id}, {"episode_delta": 1}]' title="Mark the next episode watched" aria-label="One episode on">${icon("plus", "sm")}</button>
+            <button class="btn-step" data-call="updateShowProgress" data-args='[${Number(show.id)}, {"episode_delta": -1}]' title="Unmark the last watched episode" aria-label="One episode back">${icon("minus", "sm")}</button>
+            <button class="btn-step btn-step-inc" data-call="updateShowProgress" data-args='[${Number(show.id)}, {"episode_delta": 1}]' title="Mark the next episode watched" aria-label="One episode on">${icon("plus", "sm")}</button>
           </div>
           <div class="stepper-cluster" title="Whole seasons">
             <span class="stepper-cluster-lbl">Season</span>
-            <button class="btn-step" data-call="updateShowProgress" data-args='[${show.id}, {"season_delta": -1}]' aria-label="One season back">${icon("minus", "sm")}</button>
-            <button class="btn-step btn-step-inc" data-call="updateShowProgress" data-args='[${show.id}, {"season_delta": 1}]' aria-label="One season on">${icon("plus", "sm")}</button>
+            <button class="btn-step" data-call="updateShowProgress" data-args='[${Number(show.id)}, {"season_delta": -1}]' aria-label="One season back">${icon("minus", "sm")}</button>
+            <button class="btn-step btn-step-inc" data-call="updateShowProgress" data-args='[${Number(show.id)}, {"season_delta": 1}]' aria-label="One season on">${icon("plus", "sm")}</button>
           </div>
-          <button class="btn-step btn-step-edit" data-call="openEpisodes" data-args='[${show.id}]' title="Episode checklist">${icon("checklist", "sm")}Episodes</button>
+          <button class="btn-step btn-step-edit" data-call="openEpisodes" data-args='[${Number(show.id)}]' title="Episode checklist">${icon("checklist", "sm")}Episodes</button>
         </div>`;
 }
 
@@ -110,7 +110,7 @@ function cardHtml(show) {
   const isCompleted = show.status === "completed" || (totalAired > 0 && watched >= totalAired);
   const fallback = `<div class="poster-fallback show-poster-fallback"${show.poster ? " hidden" : ""}>${icon(MEDIA_ICONS[show.media_type] || "tv")}</div>`;
   return `
-      <div class="show-poster-wrap clickable" data-call="openShow" data-args='[${show.id}]' title="Details">
+      <div class="show-poster-wrap clickable" data-call="openShow" data-args='[${Number(show.id)}]' title="Details">
         ${show.poster ? `<img class="poster show-poster" src="${esc(show.poster)}" alt="" loading="lazy" data-fallback="swap">` : ""}
         ${fallback}
         <div class="poster-top-badges">
@@ -121,13 +121,14 @@ function cardHtml(show) {
       </div>
       <div class="show-info">
         <div class="show-title-row">
-          <h3 class="show-title clickable" data-call="openShow" data-args='[${show.id}]'>${mediaIcon(show.media_type)} ${esc(displayTitle(show))} <span class="show-year">${show.year ? `(${show.year})` : ""}</span></h3>
+          <h3 class="show-title clickable" data-call="openShow" data-args='[${Number(show.id)}]'>${mediaIcon(show.media_type)} ${esc(displayTitle(show))} <span class="show-year">${show.year ? `(${show.year})` : ""}</span></h3>
           ${subtitleHtml(show)}
         </div>
         <div class="show-tags-row">
           ${householdShared ? `<span class="chip who-chip" title="${esc(householdText(show.household, 200))}">${icon(householdIcon(show.household))}<span class="who-chip-t">${esc(householdText(show.household))}</span></span>` : ""}
           <span class="chip prio-${esc(show.priority)}">${show.priority === "high" ? icon("fire") : ""}${esc(labelOf(PRIORITY, show.priority))}</span>
           <span class="chip">${esc(STATUS_LABELS[show.status] || show.status)}</span>
+          ${notOutBadge(show)}
           ${interestBadge(show)}
         </div>
         ${

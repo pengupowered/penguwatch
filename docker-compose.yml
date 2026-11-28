@@ -21,6 +21,13 @@ services:
     # restart: always, because podman-restart.service (systemctl --user enable podman-restart.service)
     # only restarts containers with that policy after a reboot
     restart: always
+    # A memory cap, so a runaway process is stopped by its container and not by the whole host running out. The same
+    # size twice (memswap_limit is memory + swap) means no swap with Docker Compose; podman-compose 1.0.6 ignores
+    # memswap_limit, and the container may then also use as much swap as the cap (docs/operations.md). The app uses
+    # about 100 MB; the System tab shows the usage against this cap. Change it with PENGUWATCH_MEMORY_LIMIT in .env
+    # (for example 2g), or take both lines out.
+    mem_limit: ${PENGUWATCH_MEMORY_LIMIT:-1536m}
+    memswap_limit: ${PENGUWATCH_MEMORY_LIMIT:-1536m}
     # SIGTERM lets the app flush pending SIMKL changes; give it time before SIGKILL
     stop_grace_period: 20s
     # The app writes only to /app/data (the volume) and /tmp (backup exports); it needs no Linux capabilities
@@ -47,6 +54,8 @@ services:
       - PENGUWATCH_LOG_FORMAT=${PENGUWATCH_LOG_FORMAT:-text}
       - PENGUWATCH_TZ=${PENGUWATCH_TZ:-}
       - PENGUWATCH_ACCESS_TOKEN=${PENGUWATCH_ACCESS_TOKEN:-}
+      - PENGUWATCH_READ_TOKEN=${PENGUWATCH_READ_TOKEN:-}
+      - PENGUWATCH_SESSION_SECRET=${PENGUWATCH_SESSION_SECRET:-}
       - PENGUWATCH_ALLOWED_HOSTS=${PENGUWATCH_ALLOWED_HOSTS:-}
       - PENGUWATCH_ALLOWED_ORIGINS=${PENGUWATCH_ALLOWED_ORIGINS:-}
       - PENGUWATCH_COOKIE_SECURE=${PENGUWATCH_COOKIE_SECURE:-}

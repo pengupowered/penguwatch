@@ -2,7 +2,6 @@
 
 import pytest
 
-from penguwatch.db.repository import DatabaseRepository
 from penguwatch.models import Show, ShowStatus, ServiceConfig
 from penguwatch.optimizer import bundles
 
@@ -60,16 +59,13 @@ def test_spend_does_not_double_count_active_members():
 
 
 @pytest.fixture
-async def repo(tmp_path):
-    r = DatabaseRepository(str(tmp_path / "bundles_int.db"))
-    await r.initialize([
+async def repo(make_repo):
+    return await make_repo("bundles_int.db", [
         svc("hulu", 9.99),
         svc("disney_plus", 13.99),
         svc("netflix", 15.49),
         svc("combo", 21.99, True, ["hulu", "disney_plus"]),
     ])
-    yield r
-    await r.close()
 
 
 async def test_sql_filters_and_stats_agree_with_pure_functions(repo):

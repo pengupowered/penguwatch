@@ -5,10 +5,27 @@ IMDb (MyAnimeList for anime) ratings.
 
 This module stays light (the registry imports it): `build` imports the parts that talk to SIMKL."""
 
+import dataclasses
 from typing import Any, ClassVar, Dict, FrozenSet, Mapping, Tuple
 
 from penguwatch.drivers.base import BuiltinRatingSource, Capability, DriverSetting
 from penguwatch.drivers.simkl.options import SimklOptions
+from penguwatch.drivers.sync_options import sync_settings
+
+
+MEMORY_NOTE = (" A reply needs about 8 times its size in memory and the container is capped at 1.5 GB by default, so a "
+               "limit above about 150 MB needs a bigger memory cap.")
+
+
+_SYNC_ROWS, _PACE_ROWS = sync_settings(
+    "SIMKL", pause_note="SIMKL publishes no limit; very short pauses risk being refused.")
+
+
+def _sized(row: DriverSetting) -> DriverSetting:
+    """A size-limit row says what the limit costs in memory (the page allows up to 1024 MB; the container may not)."""
+    return dataclasses.replace(row, effect=row.effect.replace(" A reply needs about 8 times its size in memory to read.", "")
+                               .replace(" A reply needs about 8 times its size in memory", "") + MEMORY_NOTE) \
+        if row.unit == "MB" else row
 
 
 class SimklDriver:
@@ -20,7 +37,8 @@ class SimklDriver:
     env_options: ClassVar[Tuple[Tuple[str, str], ...]] = (("SIMKL_CLIENT_ID", "client_id"),
                                                            ("SIMKL_ACCESS_TOKEN", "access_token"))
     rating_sources: ClassVar[Tuple[BuiltinRatingSource, ...]] = (
-        BuiltinRatingSource(id="simkl", name="SIMKL", label="SIMKL", column="simkl_rating"),
+        BuiltinRatingSource(id="simkl", name="SIMKL", label="SIMKL", column="simkl_rating",
+                            votes_column="simkl_votes"),
         BuiltinRatingSource(id="imdb", name="IMDb (MyAnimeList for anime)", label="IMDb", column="imdb_rating",
                             votes_column="imdb_votes"),
     )
@@ -36,16 +54,31 @@ class SimklDriver:
     home_url: ClassVar[str] = "https://simkl.com"  # credited on the Services & Sync tab
     health_url: ClassVar[str] = "https://api.simkl.com/"  # what `penguwatch doctor` checks is reachable
     # The Settings tab (group "SIMKL"): the intervals under Sync, the User-Agent name under Advanced
-    settings: ClassVar[Tuple[DriverSetting, ...]] = (
-        DriverSetting("auto_sync_interval_minutes", "sync", "Check for changes every",
-                      "How often PenguWatch asks your SIMKL account for changes while the app is in use.", unit="min"),
-        DriverSetting("idle_after_hours", "sync", "Quiet after",
-                      "With nobody using the app for this long, PenguWatch checks less often.", unit="h"),
-        DriverSetting("idle_sync_interval_minutes", "sync", "Check while quiet every",
-                      "How often the account is checked after a quiet spell. Not below the check above.", unit="min"),
+    settings: ClassVar[Tuple[DriverSetting, ...]] = tuple(_sized(row) for row in (
+        *_SYNC_ROWS,
         DriverSetting("app_name", "advanced", "App name sent to SIMKL",
                       "The name in the User-Agent of every request to SIMKL.", live=False),
-    )
+        *_PACE_ROWS,
+        DriverSetting("max_library_reply_mb", "advanced", "Largest library list reply",
+                      "The most SIMKL's list of your titles (one kind, or one status of a kind) may be, after "
+                      "decompression. A reply needs about 8 times its size in memory to read. Over it, PenguWatch asks "
+                      "one status at a time; if one is still too large, that kind is not synced and the library is left "
+                      "as it was.", unit="MB"),
+        DriverSetting("max_ratings_reply_mb", "advanced", "Largest ratings list reply",
+                      "The most SIMKL's list of your ratings may be, after decompression. A reply needs about 8 times "
+                      "its size in memory to read. Over it, ratings are not pulled.", unit="MB"),
+        DriverSetting("max_episode_list_reply_mb", "advanced", "Largest episode list reply",
+                      "The most one title's SIMKL episode list may be, after decompression. A reply needs about 8 "
+                      "times its size in memory to read. Over it, the stored list is kept.", unit="MB"),
+        DriverSetting("max_discovery_reply_mb", "advanced", "Largest discovery reply",
+                      "The most a SIMKL trending, calendar, airing, search or id-lookup reply may be, after "
+                      "decompression. A reply needs about 8 times its size in memory to read. Over it, that list is "
+                      "empty this time.", unit="MB"),
+        DriverSetting("max_other_reply_mb", "advanced", "Largest other reply",
+                      "The most any other SIMKL reply (a title's details, your account, what changed, a login, a "
+                      "change you sent) may be, after decompression. A reply needs about 8 times its size in memory "
+                      "to read.", unit="MB"),
+    ))
     not_on_page: ClassVar[Mapping[str, str]] = {
         "client_id": "a credential: the stored login (Services & Sync) wins; the import moves a file value there",
         "access_token": "a credential: the stored login (Services & Sync) wins; the import moves a file value there",
@@ -53,7 +86,9 @@ class SimklDriver:
     # 0.15 / 80aebed defaults (frozen; its packaged example wrote the same values)
     legacy_defaults: ClassVar[Mapping[str, Any]] = {
         "auto_sync_interval_minutes": 30, "idle_after_hours": 12, "idle_sync_interval_minutes": 180,
-        "app_name": "PenguWatch",
+        "app_name": "PenguWatch", "sync_pace": "normal", "call_pause_seconds": None, "details_per_pass": None,
+        "episode_lists_per_pass": None, "refresh_age_percent": None, "max_library_reply_mb": 128, "max_ratings_reply_mb": 128,
+        "max_episode_list_reply_mb": 64, "max_discovery_reply_mb": 32, "max_other_reply_mb": 16,
     }
 
     @classmethod

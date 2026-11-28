@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from penguwatch import clock as clock_module
 from penguwatch.models import MediaType, ShowStatus
-from penguwatch.sync import backoff, enrich
+from penguwatch.sync import backoff
 
 from tests.test_simkl_politeness import add_shows, env, no_spacing  # noqa: F401  (fixtures + helper)
 
@@ -50,7 +51,7 @@ class Clock:
 @pytest.fixture
 def clock(monkeypatch):
     c = Clock()
-    monkeypatch.setattr(enrich, "_utcnow", c)
+    monkeypatch.setattr(clock_module, "utc_now", c)
     return c
 
 
@@ -186,7 +187,8 @@ async def test_user_triggered_refreshes_ignore_the_back_off(env, no_spacing, clo
 
 
 @pytest.mark.asyncio
-async def test_sequel_and_enrich_failures_back_off(env, no_spacing, clock):
+async def test_enrich_failures_back_off(env, no_spacing, clock):
+    """Sequels come with the details (one call): a failed details call is the one back-off."""
     repo, client, sync = env
     (anime,) = await add_shows(repo, 1, status=ShowStatus.COMPLETED, media_type=MediaType.ANIME)
     calls = []
@@ -196,9 +198,9 @@ async def test_sequel_and_enrich_failures_back_off(env, no_spacing, clock):
         raise RuntimeError("down")
 
     client.get_details = get_details
-    assert await sync.refresh_sequels() == 1
-    assert await sync.refresh_sequels() == 0
     assert await sync.enrich_titles() == 1  # fails quietly inside _fetch_details -> empty -> back-off
-    assert set(await attempts_of(repo)) == {f"sequels:{anime}", f"enrich:{anime}"}
+    assert await sync.enrich_titles() == 0
+    assert set(await attempts_of(repo)) == {f"enrich:{anime}"}
     clock.now += timedelta(hours=24)
-    assert await sync.refresh_sequels() == 1
+    assert await sync.enrich_titles() == 1
+    assert len(calls) == 2

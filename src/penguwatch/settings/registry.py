@@ -98,7 +98,7 @@ def unwrap_optional(annotation) -> Tuple[Any, bool]:
 def field_constraints(info: FieldInfo) -> Dict[str, Any]:
     """What the page needs to know of a field: {type, nullable, min, max, exclusive_min, exclusive_max, min_length,
     max_length, step, choices}. type is number | integer | boolean | text | choice, or the field's
-    json_schema_extra["ui_type"] (timezone | theme | names | hour | driver | drivers), or list | object | map for
+    json_schema_extra["ui_type"] (timezone | theme | names | hour | driver | drivers | tabs), or list | object | map for
     list-item fields. Read from the annotation and its pydantic metadata."""
     annotation, nullable = unwrap_optional(info.annotation)
     extra = info.json_schema_extra if isinstance(info.json_schema_extra, dict) else {}
@@ -222,7 +222,8 @@ def _driver_rows(section: str) -> List[Setting]:
     """The options the drivers show in `section` (each driver's `settings`), by driver name, grouped under its
     label."""
     return [Setting(key=f"{name}.{row.field}", section="", group=driver.label, label=row.label, effect=row.effect,
-                    unit=row.unit, live=row.live, driver=name)
+                    unit=row.unit, live=row.live, driver=name,
+                    choice_labels=dict(row.choice_labels) if row.choice_labels else None, empty=row.empty)
             for name, driver in sorted(DRIVERS.items()) for row in getattr(driver, "settings", ())
             if row.section == section]
 
@@ -258,6 +259,9 @@ SETTINGS: Tuple[Setting, ...] = tuple(
         _s("display.effects", "Theme animation",
            "A theme's subtle background animation, in browsers that have not turned it on or off in the header menu. "
            "It never runs when the system asks for reduced motion."),
+        _s("display.phone_tabs", "Phone tab bar",
+           "The tabs on the bottom bar of a phone, in order (1 to 4; More is always last and holds the rest). "
+           "Applies to a page when it is next loaded.", empty="None"),
         _s("server.timezone", "Time zone",
            "The household's day: renewal countdowns, what airs today, the digest hour, History's charts.",
            env="PENGUWATCH_TZ", empty="the server's zone (TZ, else UTC)"),
