@@ -1,5 +1,4 @@
 // Up Next: the next episode of every show in progress, on the demo library (scripts/demo_library.py).
-import fs from "node:fs";
 export const subject = "panel:upnext";
 export const variants = ["demo"];
 
@@ -65,13 +64,13 @@ export const steps = [
     await waitSome("#upnext-container .upnext-card", all);
     eq("All again", await count(), all);
   }],
-  ["phone (390 px): the filter chips wrap inside the window, every chip whole (default, synthwave and amber-crt)", async ({ eq, goTab, layoutSettled, page, phone, pickLook, sleep }) => {
+  ["phone (390 px): the filter chips wrap inside the window, every chip whole (default, synthwave and amber-crt)", async ({ settled, eq, goTab, layoutSettled, page, phone, pickLook }) => {
     await goTab("upnext");
     for (const look of ["", "synthwave", "amber-crt"]) {
       await pickLook(look);
       await phone(async () => {
         await layoutSettled();
-        await sleep(200);
+        await settled();
         const m = await page.$eval("#upnext-chips", (row) => {
           const box = row.getBoundingClientRect();
           return { scrolls: row.scrollWidth > row.clientWidth + 0.5, chips: [...row.querySelectorAll(".upnext-chip")].map((c) => { const r = c.getBoundingClientRect(); return { text: c.textContent.replace(/\s+/g, " ").trim(), out: r.left < Math.max(0, box.left) - 0.5 || r.right > Math.min(innerWidth, box.right) + 0.5 || c.scrollWidth > c.clientWidth + 0.5 }; }) };
@@ -112,17 +111,4 @@ export const steps = [
       eq("sticks out", (await sticksOut()).join(" | "), "");
     });
   }, { variants: ["household"] }],
-  // js/util.js hasAired is the page's copy of the server's "has it aired" rule (docs/ui.md, "Client copies of server rules");
-  // tests/data/aired_rule_cases.json is run against the server's rule too (tests/test_aired_rule_cases.py)
-  ["the page's hasAired agrees with the server's rule on the shared table of cases", async ({ eq, page }) => {
-    const table = JSON.parse(fs.readFileSync(new URL("../../data/aired_rule_cases.json", import.meta.url), "utf8"));
-    const got = await page.evaluate(async (t) => {
-      const main = [...document.scripts].find((s) => /\/js\/main\.js/.test(s.src));
-      const { hasAired, householdDay } = await import(new URL("util.js", main.src).href);
-      const now = new Date(t.now);
-      return { today: householdDay(now), answers: t.cases.map((c) => [c.name, hasAired(c.air_at, c.air_date, now)]) };
-    }, table);
-    eq("the household's date at the table's `now`", got.today, table.today);
-    eq("cases where the page and the server differ", got.answers.filter(([name, aired]) => aired !== table.cases.find((c) => c.name === name).aired).map(([name]) => name).join(" | "), "");
-  }],
 ];

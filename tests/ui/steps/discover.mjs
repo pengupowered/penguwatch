@@ -16,19 +16,19 @@ export const steps = [
     await noOldLabels();
   }],
 
-  ["without a login the page makes no request to /api/discover/*", async ({ base, eq, ok, page, pageReady, sleep, text }) => {
+  ["without a login the page makes no request to /api/discover/*", async ({ base, eq, ok, page, pageReady, settled, text }) => {
     const asked = [];
     const watch = (r) => { if (new URL(r.url()).pathname.startsWith("/api/discover/")) asked.push(r.url()); };
     page.on("request", watch);
     try {
       await page.goto(base + "/#/discover", { waitUntil: "load" }); // Discover is the first tab shown
       await pageReady();
-      await sleep(1000); // the login state arrives after the page loads; the panel looks again then
+      await settled(); // the login state arrives after the page loads; the panel looks again then
       await page.click('#discover-mode [data-mode="foryou"]');
-      await sleep(500);
+      await settled();
       await page.click('#discover-mode [data-mode="trending"]');
       await page.select("#discover-media", "movies");
-      await sleep(500);
+      await settled();
     } finally {
       page.off("request", watch);
     }

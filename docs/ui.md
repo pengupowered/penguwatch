@@ -118,7 +118,7 @@ only copies; do not add a third.
 
 - **Has an episode aired** (`hasAired` in `js/util.js`): the instant when there is one, else the date. The server's rule is
   `release.episode_aired`. `tests/data/aired_rule_cases.json` is a table of cases that both must answer alike:
-  `tests/test_aired_rule_cases.py` runs it against the server, `tests/ui/steps/upnext.mjs` against the page in a browser.
+  `tests/test_aired_rule_cases.py` runs it against the server, `tests/ui/logic/rules.test.mjs` against the page's module.
 - **The library's filters** (`matchesFilters` in `panels/watchlist/panel.js`): decides whether a title just edited still
   belongs in the list on screen without asking the server again. The server's filters are `GET /api/shows`
   (`api/shows.py`, `db/shows.py`); a change to a filter changes both.

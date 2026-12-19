@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-19
+
+Nothing changes in the app: this release is the same PenguWatch with faster tests behind it.
+
+### Changed
+- **Test tooling only, never part of an install: the browser tests take about a tenth of the time** (14 minutes to 90
+  seconds). They run side by side, every theme is checked on one loaded page instead of a reload for each, and what needs
+  no browser (which theme a browser shows, the limits on a theme's effect, the rule for "has it aired") is tested in plain
+  Node. `scripts/test-ui.sh --quick` runs only those small tests, in seconds. New development dependencies: pytest-xdist
+  and execnet.
+
 ## [0.18.1] - 2026-12-19
 
 ### Security
@@ -642,7 +653,8 @@ The first public release.
 - The example `config.yaml` no longer sets `server.host` or `database.db_path`; leave them out to get the defaults
   above. The container and `docker compose` behave as before, and your existing `config.yaml` keeps working.
 
-[Unreleased]: https://github.com/pengupowered/penguwatch/compare/v0.18.1...HEAD
+[Unreleased]: https://github.com/pengupowered/penguwatch/compare/v0.18.2...HEAD
+[0.18.2]: https://github.com/pengupowered/penguwatch/compare/v0.18.1...v0.18.2
 [0.18.1]: https://github.com/pengupowered/penguwatch/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/pengupowered/penguwatch/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/pengupowered/penguwatch/compare/v0.16.0...v0.17.0

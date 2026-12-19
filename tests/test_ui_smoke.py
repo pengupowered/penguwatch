@@ -56,15 +56,19 @@ def free_port() -> int:
 # webhook that signs with PENGUWATCH_WEBHOOK_DEMO (read-only on the page); `household` is the demo library with three
 # people and `solo` with one (scripts/demo_library.py --people; the steps that say variants: ["household"] or ["solo"]);
 # the Firefox run is one pass over the core steps only.
-RUNS = [pytest.param("demo", "chromium", id="demo"), pytest.param("token", "chromium", id="token"),
-        pytest.param("themed", "chromium", id="themed"), pytest.param("pinned", "chromium", id="pinned"),
-        pytest.param("household", "chromium", id="household"), pytest.param("solo", "chromium", id="solo"),
-        pytest.param("demo", "firefox", id="demo-firefox")]
+# `looks` and `looks-phone` are the demo library again, for the steps that put every theme on one loaded page (core.mjs
+# sweepLooks), in both browsers. A run is (variant, slice, browser): slice "1/2" runs the first of two parts of the step files (smoke.mjs's SHARD).
+# The order is the order the workers of scripts/test-ui.sh take them in: the longest first.
+RUNS = [pytest.param(variant, shard, browser, id="-".join([variant] + ([shard.replace("/", "of")] if shard != "1/1" else []) + (["firefox"] if browser == "firefox" else [])))
+        for variant, shard, browser in (
+            ("looks", "1/1", "firefox"), ("demo", "1/2", "chromium"), ("demo", "2/2", "chromium"), ("looks", "1/1", "chromium"),
+            ("looks-phone", "1/1", "firefox"), ("demo", "1/1", "firefox"), ("looks-phone", "1/1", "chromium"), ("household", "1/1", "chromium"), ("token", "1/1", "chromium"), ("themed", "1/1", "chromium"),
+            ("pinned", "1/1", "chromium"), ("solo", "1/1", "chromium"))]
 PEOPLE = {"household": 3, "solo": 1}  # the household of each variant (2 for the others)
 
 
-@pytest.mark.parametrize("variant, browser", RUNS)
-def test_dashboard_in_headless_browser(tmp_path, variant, browser):
+@pytest.mark.parametrize("variant, shard, browser", RUNS)
+def test_dashboard_in_headless_browser(tmp_path, variant, shard, browser):
     """`demo`: every panel and dialog on the demo library. `token`: the same app behind PENGUWATCH_ACCESS_TOKEN: the
     sign-in page, then the core steps. `themed`: the server's default theme (display.theme). `household` / `solo`: three
     people / one person. `demo-firefox`: the core steps in Firefox (PENGUWATCH_BROWSER=firefox)."""
@@ -124,8 +128,8 @@ def test_dashboard_in_headless_browser(tmp_path, variant, browser):
                 pytest.fail(f"the app did not start:\n{output}")
         out_dir = tmp_path / "out"  # screenshots; tmp_path is the only writable place in the container
         out_dir.mkdir()
-        run = subprocess.run(["node", str(UI / "smoke.mjs"), base, str(out_dir), variant], env=env, capture_output=True, text=True, timeout=600)
-        print(run.stdout)  # shown with -s: the steps that passed
+        run = subprocess.run(["node", str(UI / "smoke.mjs"), base, str(out_dir), variant, shard], env=env, capture_output=True, text=True, timeout=600)
+        print(run.stdout, run.stderr)  # shown with -rP: the steps that passed, and how long each took
         assert run.returncode == 0, f"{run.stdout}\n{run.stderr}"
     finally:
         if server is not None and server.poll() is None:

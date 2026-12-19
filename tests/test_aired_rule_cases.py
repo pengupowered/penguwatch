@@ -2,7 +2,7 @@
 (`aired_sql`, `aired_sql_next`, the episode test inside `out_sql`, `is_out`) on the same rows.
 
 The page has its own copy of the rule (`hasAired` in static/js/util.js, named in docs/ui.md as an intended client copy);
-tests/ui/steps/upnext.mjs runs the same table against it in a browser, so the two cannot drift apart unnoticed.
+tests/ui/logic/rules.test.mjs runs the same table against it, so the two cannot drift apart unnoticed.
 """
 
 import json

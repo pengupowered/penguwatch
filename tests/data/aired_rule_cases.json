@@ -1,5 +1,5 @@
 {
-  "about": "Cases of the rule 'has this episode aired': the instant when there is one, else the date. The server's release.episode_aired (tests/test_aired_rule_cases.py, which also runs every SQL form of the rule on the same rows) and the page's hasAired in js/util.js (tests/ui/steps/upnext.mjs) both have to give `aired` for each. `now` is the instant the rule is asked at and `today` the household's date then (the page's household zone must put `now` on `today`: noon UTC does so for every zone from UTC-12 to UTC+11).",
+  "about": "Cases of the rule 'has this episode aired': the instant when there is one, else the date. The server's release.episode_aired (tests/test_aired_rule_cases.py, which also runs every SQL form of the rule on the same rows) and the page's hasAired in js/util.js (tests/ui/logic/rules.test.mjs) both have to give `aired` for each. `now` is the instant the rule is asked at and `today` the household's date then (the page's household zone must put `now` on `today`: noon UTC does so for every zone from UTC-12 to UTC+11).",
   "now": "2026-11-27T12:00:00Z",
   "today": "2026-11-27",
   "cases": [

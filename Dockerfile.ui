@@ -1,4 +1,4 @@
-# Project image for the opt-in dashboard browser tests (tests/test_ui_smoke.py, tests/test_ui_lint.py): the generic UI
+# Project image for the opt-in dashboard browser tests (tests/test_ui_*.py): the generic UI
 # test runner (Chromium, Firefox, fonts, node, puppeteer-core/eslint/globals in /opt/pgbrowser; built by
 # tests/ui/runner/build.sh) plus PenguWatch's Python test setup. Test-only: nothing of it enters the production
 # image. Run it with scripts/test-ui.sh.
@@ -23,4 +23,4 @@ COPY scripts/demo_library.py scripts/demo_library.py
 USER 10001
 ENV PENGUWATCH_UI_SMOKE=1
 ENV PENGUWATCH_BROWSER_ARGS=${UI_BROWSER_ARGS}
-CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_ui_smoke.py", "tests/test_ui_lint.py", "tests/test_ui_steps.py"]
+CMD ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_ui_smoke.py", "tests/test_ui_lint.py", "tests/test_ui_logic.py", "tests/test_ui_steps.py"]

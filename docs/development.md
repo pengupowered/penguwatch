@@ -19,44 +19,80 @@ and the rules its tests enforce: [The web UI](ui.md).
 
 ## Browser tests
 
+### Which kind of UI test
+
+Test a thing at the cheapest level that can catch it being wrong:
+
+| Level | For | Where | Time |
+|---|---|---|---|
+| Logic test | words, numbers, states, what a module does with data, a clock or a setting of the system | `tests/ui/logic/*.test.mjs`, plain Node | all in about 1 s |
+| Look sweep | how every tab looks in every theme, mode and width | `sweepLooks` in `tests/ui/steps/core.mjs` (the `looks` runs), one loaded page | under a minute per width and browser, side by side |
+| Browser step | whole flows in the running app: sign-in, saving, keyboard and focus, the page as a whole | `tests/ui/steps/` | up to seconds **per step** |
+
+- **Start at the top.** A new check is a logic test unless it needs something drawn or the running app.
+- **No loop over the themes in a step, and no reload per theme.** The sweep opens every tab once, then puts each look on the
+  open page and measures every tab in it. A panel's own step uses the standard theme, and a skin only where that skin
+  changes the thing it checks.
+- **No fixed waits.** Wait for the thing itself (`until`), or for the tab to have what it asked for (`settled`). The one use
+  for a fixed wait is to show that something does *not* happen, such as an effect starting under reduced motion.
+- **Take a browser step out only when a smaller test fails for the same planted bug.**
+
+While working, `scripts/test-ui.sh --quick` runs the logic tests, ESLint and the step-file guards, with no browser. Before a
+merge, run `scripts/test-ui.sh`.
+
+**Logic tests** import the dashboard's own modules. `page-stub.mjs` stands in for what those touch while they are imported (it
+draws and finds nothing), so import it first and the module with its `dashboard("js/util.js")`. `themePage()` is the page as
+the themes see it: `<html>`, the stylesheet links, the effect's layer and a clock only the test moves, so a minute of an
+effect takes no time. `tests/test_ui_logic.py` gives the tests the server's real theme list and settings schema.
+
+**The kit.** `tests/ui/kit/` and `tests/ui/runner/` are copies of a small test kit that several apps share: the step runner and its
+guards, the browser with its error collection and waits, the stand-in page of the logic tests, the card check, the container's
+limits and the browser image. They are never edited here (`test_ui_kit.py` compares them with `kit/kit.json`); what knows this
+app's pages is in `lib.mjs`, `smoke.mjs` and `logic/page-stub.mjs`. Each run's result lists its five slowest steps.
+
+### The browser runs
+
 The dashboard has an in-repo browser test: headless Chromium (and one pass in Firefox) drives the real app on the made-up
 demo library (`scripts/demo_library.py`; the private `.seed/` library is never used). It lives in `tests/ui/`. Nothing is installed on the host and nothing of it is a dependency of the project.
 
 ```bash
 tests/ui/runner/build.sh        # once: the runner image localhost/ui-test-runner:1 (Chromium, Firefox, Node, puppeteer-core, ESLint)
-scripts/test-ui.sh              # build Dockerfile.ui on it and run tests/test_ui_smoke.py, test_ui_lint.py, test_ui_steps.py
+scripts/test-ui.sh              # build Dockerfile.ui on it and run every tests/test_ui_*.py
+scripts/test-ui.sh --quick      # the small ones only (logic, lint, guards), in seconds
 scripts/test-ui.sh -k token -x  # pytest arguments; --command <cmd...> runs a command in the container instead
 ```
 
-`tests/ui/runner/` is shared byte for byte with the maintainer's other dashboard project, so both build the identical
-image (change it there first). Building is the only step with network access; the tests run in a throwaway container with
+`tests/ui/runner/` is the same in every app that uses the kit, so they all build the identical image. Building is the only step with network access; the tests run in a throwaway container with
 `--network none`, no capabilities, a read-only root and a tmpfs `/tmp`, with a memory cap, a pids limit and a `--timeout`
 (`PENGUWATCH_TEST_TIMEOUT`, `PENGUWATCH_TEST_MEMORY`), and a low CPU weight (`--cpu-shares 256`, cgroup `cpu.weight`
 about 10 against the default 100; `PENGUWATCH_TEST_CPU_SHARES`) so a test run gives way to the apps on the same host when
 it is busy. All three test scripts (`test.sh`, `test-ui.sh`, `test-container.sh` with Podman) build through
 `scripts/lib-test-image.sh`: images are tagged per work tree, run by id, and carry the labels `penguwatch.test-tree` (`<image name>.<key>`, so one script's build never removes another's image) and
 `penguwatch.test-root` (the work tree's path); after a build the work tree's older images, and the images of work trees
-that no longer exist, are removed, so test runs leave no dangling images behind. A multi-stage build (`test-container.sh`, `deploy.sh`) first builds each builder stage on its own (`build_test_stages`, tagged `<name>-<stage>:<key>`), because podman otherwise keeps every builder stage's last image as an untagged orphan. The runs go one
-after another (no pytest-xdist). The three files are skipped in the normal unit suite unless `PENGUWATCH_UI_SMOKE=1`
-is set, which `Dockerfile.ui` does. CI runs them in the `runner-image` and `ui` jobs.
+that no longer exist, are removed, so test runs leave no dangling images behind. A multi-stage build (`test-container.sh`, `deploy.sh`) first builds each builder stage on its own (`build_test_stages`, tagged `<name>-<stage>:<key>`), because podman otherwise keeps every builder stage's last image as an untagged orphan. The browser runs go
+side by side with pytest-xdist, 4 at a time, 6 on a machine with 16 or more cores (`PENGUWATCH_UI_WORKERS`; `-n <N>` wins),
+under a cap of two cores per worker and at most 10 (`PENGUWATCH_TEST_CPUS`, `0` for none), in the order of `RUNS` in
+`test_ui_smoke.py`, the longest first. The files are skipped in the normal unit suite unless `PENGUWATCH_UI_SMOKE=1`
+is set, which `Dockerfile.ui` does (`test_ui_logic.py` needs only Node 22.15 or newer). CI runs them in the `runner-image` and `ui` jobs.
 
 - **Variants** (`test_ui_smoke.py`, each its own app on a free port with its own data directory): `demo` is the demo
-  library with SIMKL not connected, in Chromium: every step file. `token` is the same behind `PENGUWATCH_ACCESS_TOKEN`:
-  the run signs in through the sign-in page, then the core steps. `themed` is the app started with `display: {theme: nord}` (the core steps marked `variants: ["themed"]`: the server default theme). `household` and `solo` are the demo library
+  library with SIMKL not connected, in Chromium: every step file, in two runs side by side (`SHARD_WEIGHT` in `smoke.mjs`). `looks` and `looks-phone` are that library again, for the steps that go through every theme
+  (1440 and 390 px), in both browsers.
+  `token` is the same behind `PENGUWATCH_ACCESS_TOKEN`: the run signs in through the sign-in page, then every tab. `themed` is the app started with `display: {theme: nord}` (the core steps marked `variants: ["themed"]`: the server default theme). `household` and `solo` are the demo library
   with three people and with one (`scripts/demo_library.py --people 3` / `--people 1`; the steps marked
   `variants: ["household"]` or `["solo"]`). `demo-firefox` is the core steps in Firefox
-  (`PENGUWATCH_BROWSER=firefox`, WebDriver BiDi; `FIREFOX_FILES` in `smoke.mjs`). There is no signed-in variant: a SIMKL
+  (`PENGUWATCH_BROWSER=firefox`, WebDriver BiDi; `firefoxFiles` in `smoke.mjs`). There is no signed-in variant: a SIMKL
   login would make the sync worker call SIMKL five seconds after the start and the header would change state at an
   arbitrary moment; it needs the sync driver stubbed (a `tests/ui/serve.py`) first.
 - The browser opens the app as `http://penguwatch-test:<port>`, a single-label name that `lib.mjs` maps to 127.0.0.1, so
   the page is not a secure context (no Clipboard API), like a person on the LAN.
 - A run fails on any failed step, page error, console error, CSP violation, failed request or HTTP status 400 or more
   from the app. `KNOWN_RESPONSES` and `KNOWN_OVERFLOWS` in `lib.mjs` (empty now) list known ones, each with the reason.
-- **Layout.** `tests/ui/smoke.mjs` is the runner, `lib.mjs` the shared context every step receives (`page`, `until`,
-  `click`, `goTab`, `sticksOut`, `pickLook`, `pickMode`, `eq`, `ok`, ...), `guards.mjs` checks the step files before any step runs,
+- **Layout.** `tests/ui/smoke.mjs` starts the runner (`kit/runner.mjs`), `lib.mjs` makes the shared context every step receives (`page`, `until`,
+  `click`, `goTab`, `sticksOut`, `pickLook`, `pickMode`, `eq`, `ok`, ...), `kit/guards.mjs` checks the step files before any step runs,
   `eslint.config.mjs` is the lint config (`static/js`, `panels`, `dialogs` as modules, `theme.js` as a classic script,
   and the tests themselves).
-- **Step files** are `tests/ui/steps/<id>.mjs`: `core.mjs` (the page: header, every tab at 1440 and 390 px, the theme menu and every theme in each mode, icons),
+- **Step files** are `tests/ui/steps/<id>.mjs`: `core.mjs` (the page: header, every tab at 1440 and 390 px, the theme menu, the sweep of every theme, icons),
   `<panel-id>.mjs` for a panel in `static/panels/<id>`, `<dialog-id>.mjs` for a dialog in `static/dialogs/<id>`. Order:
   core, the panels in page order, the dialogs alphabetically; the page is reloaded between files (desktop, no stored
   settings), so a file relies only on its own earlier steps. A failed step ends its file, not the run (`fatal` ends the run).

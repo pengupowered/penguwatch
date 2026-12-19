@@ -360,8 +360,8 @@ phone's browser bar.
    description and colours. Give every colour token in each mode (the loader names the ones that are missing).
 2. Run `scripts/test.sh -k themes`. The folder is picked up by `test_every_theme_folder`; it names any check the palette
    fails, with the ratio. Adjust the palette until it passes.
-3. Run `scripts/test-ui.sh` (`THEMES` in `tests/ui/lib.mjs` is read from the theme folders): it switches to the theme in each of
-   its modes at 1440 and 390 px and compares the colours the page computes with the file.
+3. Run `scripts/test-ui.sh` (`THEMES` in `tests/ui/lib.mjs` is read from the theme folders): it puts the theme on in each of
+   its modes at 1440 and 390 px, compares the colours the page computes with the file and looks at every tab.
 4. Add the id to the list in `docs/configuration.md` and `config.example.yaml` (both copies), to `IDS` in
    `tests/test_themes.py`, the name to the credits below if it is a published palette, and a line to the CHANGELOG.
 
@@ -387,8 +387,9 @@ Synthwave (`static/themes/synthwave/`) is the reference: copy its folder and cha
 6. **Tests.** Add the id to `IDS` and `SKINNED` in `tests/test_themes.py` (`scripts/test.sh -k themes`: the palette checks,
    the skin and effect contracts, the folder), and to `THEMES` and `SKINS` in `tests/ui/lib.mjs` with `{ effect: true }` when
    it has one (`scripts/test-ui.sh`: the theme in each of its modes at 1440 and 390 px, the tab strip, every tab at both
-   widths, the skin linked and scoped, the effect started, paused while hidden, never under reduced motion, off with the
-   Animation item, never above a poster, and gone on a switch). Look at every tab yourself in both widths, and add the
+   widths, the skin linked and scoped, the effect never above a poster; and in `tests/ui/logic/themes.test.mjs` the effect's
+   rate, and gone on a switch. Paused while hidden, never under reduced motion and off with the Animation item are the
+   engine's, tested there too). Look at every tab yourself in both widths, and add the
    name to the menu's list in this page and in `docs/configuration.md`.
 
 ## Palette credits

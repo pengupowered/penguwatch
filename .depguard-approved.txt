@@ -12,6 +12,7 @@ charset-normalizer
 click
 colorama
 cryptography
+execnet
 fastapi
 googleapis-common-protos
 h11
@@ -48,6 +49,7 @@ pygments
 pyjwt
 pytest
 pytest-asyncio
+pytest-xdist
 python-dotenv
 python-multipart
 pywin32

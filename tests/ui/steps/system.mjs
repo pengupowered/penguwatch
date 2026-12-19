@@ -117,11 +117,16 @@ export const steps = [
       eq(`${where}: no cap says so, with today's value and no bar`, `${none.val}|${none.sub}|${none.width}`, "93.0 MB|no cap · peak 107.0 MB|null");
       const proc = await show({ used_bytes: 93 * MB, limit_bytes: null, peak_bytes: null, source: "process" });
       eq(`${where}: outside a container`, `${proc.val}|${proc.sub}`, "93.0 MB|no cap");
-      eq(`${where}: sticks out`, (await sticksOut()).join(" | "), "");
     };
+    const fits = async (where) => eq(`${where}: sticks out`, (await sticksOut()).join(" | "), "");
     await goTab("system");
     await check("1440 px");
-    await phone(async () => { await check("390 px"); });
+    await fits("1440 px");
+    await phone(async () => { // the longest words, at the narrowest
+      await install();
+      ok("390 px: the words", /very close to the cap/.test((await show({ used_bytes: 1.4 * GB, limit_bytes: 1.5 * GB, peak_bytes: 1.4 * GB, source: "cgroup" })).sub));
+      await fits("390 px");
+    });
     await page.evaluate(() => { window.__mem = null; });
     await goTab("history");
     await goTab("system");

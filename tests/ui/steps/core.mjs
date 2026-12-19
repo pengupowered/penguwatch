@@ -1,16 +1,16 @@
 // The page as a whole: header and tabs, every tab at desktop and phone width, the theme menu and every theme, every skin
 // and its effect within the engine's limits, the icons.
 export const subject = "core";
-export const variants = ["demo", "token"];
+export const variants = ["demo"];
 
 // Opens every tab (by its route, as a bookmark does) and reports what is wrong with each: a console or page error it
 // caused, an empty heading, something sticking out sideways.
-const visitTabs = async ({ tabsOf, goTab, page, problems, sleep, sticksOut }) => {
+const visitTabs = async ({ tabsOf, goTab, page, problems, settled, sticksOut }) => {
   const wrong = [];
   for (const t of await tabsOf()) {
     const before = problems.length;
     await goTab(t.route);
-    await sleep(300); // the tab's own requests and a late console error
+    await settled(); // the tab's own requests, and an error one of them causes
     const head = await page.$eval(".tab-pane.active h1", (h) => h.textContent.trim()).catch(() => "");
     if (!head) wrong.push(`${t.id}: no heading`);
     if (await page.$eval(".tab-pane.active", (p) => p.id) !== t.tab) wrong.push(`${t.id}: the pane shown is not ${t.tab}`);
@@ -21,81 +21,82 @@ const visitTabs = async ({ tabsOf, goTab, page, problems, sleep, sticksOut }) =>
   return wrong.join(" | ");
 };
 
-// Every theme in each of its modes, picked in the header menu: what the page shows, what the menu says, what a reload
-// brings back. The expected colours are the theme.json files' (served under /static/themes/); the default theme's are
-// tokens.css's. `colours` ends the run of one width: one theme and mode must not look like another.
+// Every theme in each of its modes on one loaded page (the `looks` and `looks-phone` runs): every tab is opened once, then each look is put on
+// with the menu's own code (js/themes.js) and every tab is laid out and measured in it, with no reload and nothing fetched
+// again. What a reload brings back (theme.js) and what the menu says of each theme are logic tests (tests/ui/logic). The
+// expected colours are the theme.json files'; the default theme's are tokens.css's.
 const DEFAULT_COLOURS = { dark: { "--bg": "#0a0e13", "--surface-1": "#10151c", "--ink-1": "#edf1f5", "--accent": "#5aa2ff" }, light: { "--bg": "#f1f4f7", "--surface-1": "#ffffff", "--ink-1": "#0f1720", "--accent": "#1a64c4" } };
 const rgbOf = (hex) => `rgb(${[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
-const checkLooks = async ({ THEMES, eq, goTab, ok, page, pageReady, pickLook, pickMode, problems, readMenu, sticksOut, storedLook, storedMode, tokenNow }) => {
-  const seen = new Map();
+const openEveryTab = async ({ goTab, settled, tabsOf }) => { for (const t of await tabsOf()) { await goTab(t.route); await settled(); } };
+// Puts a look on and waits until it shows (its stylesheets have loaded). mode: "dark", "light" or "" (the system's)
+const putOn = async (page, id, mode) => {
+  await page.evaluate(async (look, m) => {
+    const themes = await import(document.querySelector('script[src$="/js/main.js"]').src.replace(/main\.js$/, "themes.js"));
+    themes.setMode(m);
+    themes.setLook(look);
+  }, id, mode);
+  await page.waitForFunction((look) => document.documentElement.dataset.look === (look || document.documentElement.dataset.lookDefault), { timeout: 10000, polling: 5 }, id);
+};
+const sweepLooks = async (ctx) => {
+  const { THEMES, SKINS, eq, ok, page, problems, sticksOut, tabsOf, until } = ctx;
+  const width = page.viewport().width;
   const before = problems.length;
-  const show = (id, mode) => `${id} ${mode} at ${page.viewport().width}`;
-  const snapshot = () => page.evaluate(() => ({
-    look: document.documentElement.dataset.look, mode: document.documentElement.dataset.theme,
-    scheme: getComputedStyle(document.documentElement).colorScheme, body: getComputedStyle(document.body).backgroundColor,
-    meta: document.querySelector('meta[name="theme-color"]').content.toLowerCase(),
-    sheets: [...document.querySelectorAll("link[data-look-css]")].map((l) => l.dataset.lookCss).join(),
-    wide: document.documentElement.scrollWidth > document.documentElement.clientWidth + 1,
-  }));
-  // what <html> carries, and its --bg, at the moment <body> starts: the first paint (static/theme.js has run by then; the
-  // menu's script has not, and would hide a boot script that ignores the stored choice)
-  const { identifier } = await page.evaluateOnNewDocument(() => {
-    new MutationObserver((_, obs) => {
-      if (!document.body) return;
-      const root = document.documentElement;
-      window.__atBody = [root.dataset.look, root.dataset.theme ?? "", getComputedStyle(root).getPropertyValue("--bg").trim().toLowerCase(), document.querySelectorAll("link[data-look-css]").length].join("|");
-      obs.disconnect();
-    }).observe(document, { childList: true, subtree: true });
-  });
+  const seen = new Map();
+  const wrong = [];
+  await openEveryTab(ctx);
+  const tabs = await tabsOf();
+  const own = await page.evaluate(async (ids) => Object.fromEntries(await Promise.all(ids.map(async (i) => [i, (await (await fetch(`/static/themes/${i}/theme.json`)).json()).tokens]))), THEMES.map(([id]) => id).filter((id) => id !== "default"));
   for (const [id, modes] of THEMES) {
-    const own = id === "default" ? null : await page.evaluate(async (i) => (await (await fetch(`/static/themes/${i}/theme.json`)).json()).tokens, id);
-    await pickLook(id);
+    const effect = SKINS.find(([skin]) => skin === id)?.[1].effect; // undefined: no skin
     for (const mode of modes) {
-      if (modes.length > 1) await pickMode(mode);
-      const what = show(id, mode);
-      const want = (id === "default" ? DEFAULT_COLOURS : own)[mode];
-      const check = async (stage) => {
-        if (stage === "after a reload") eq(`${what} ${stage}: on <html> with its colours when the body starts`, await page.evaluate(() => window.__atBody), `${id}|${mode}|${want["--bg"].toLowerCase()}|${id === "default" ? 0 : 1}`);
-        const now = await snapshot();
-        eq(`${what} ${stage}: <html data-look>`, now.look, id);
-        eq(`${what} ${stage}: <html data-theme>`, now.mode, mode);
-        eq(`${what} ${stage}: color-scheme`, now.scheme, mode);
-        for (const token of Object.keys(DEFAULT_COLOURS.dark)) eq(`${what} ${stage}: ${token}`, await tokenNow(token), want[token].toLowerCase());
-        eq(`${what} ${stage}: the body is painted with --bg`, now.body, rgbOf(want["--bg"]));
-        eq(`${what} ${stage}: theme-color follows --bg`, now.meta, want["--bg"].toLowerCase());
-        eq(`${what} ${stage}: only this theme's stylesheet`, now.sheets, id === "default" ? "" : id);
-        if (id !== "default" && !want["--poster-bg"]) eq(`${what} ${stage}: --poster-bg is made from --surface-3`, await tokenNow("--poster-bg"), await tokenNow("--surface-3"));
-        ok(`${what} ${stage}: no sideways scroll`, !now.wide);
-        eq(`${what} ${stage}: nothing sticks out`, (await sticksOut()).join("; "), "");
-      };
-      await check("after the pick");
+      const what = `${id} ${mode} at ${width}`;
+      const want = (id === "default" ? DEFAULT_COLOURS : own[id])[mode];
+      await putOn(page, id, mode);
+      const now = await page.evaluate((tokens) => {
+        const root = document.documentElement;
+        const css = getComputedStyle(root);
+        const token = (t) => css.getPropertyValue(t).trim().toLowerCase();
+        return { attributes: `${root.dataset.look}|${root.dataset.theme}|${css.colorScheme}`, body: getComputedStyle(document.body).backgroundColor, meta: document.querySelector('meta[name="theme-color"]').content.toLowerCase(),
+          sheets: [...document.querySelectorAll("link[data-look-css]")].map((l) => l.dataset.lookCss).join(), tokens: Object.fromEntries(tokens.map((t) => [t, token(t)])), poster: [token("--poster-bg"), token("--surface-3")] };
+      }, Object.keys(DEFAULT_COLOURS.dark));
+      eq(`${what}: on <html>, and its color-scheme`, now.attributes, `${id}|${mode}|${mode}`);
+      for (const [token, value] of Object.entries(now.tokens)) eq(`${what}: ${token}`, value, want[token].toLowerCase());
+      eq(`${what}: the body is painted with --bg`, now.body, rgbOf(want["--bg"]));
+      eq(`${what}: theme-color follows --bg`, now.meta, want["--bg"].toLowerCase());
+      eq(`${what}: only this theme's stylesheet`, now.sheets, id === "default" ? "" : id);
+      if (id !== "default" && !want["--poster-bg"]) eq(`${what}: --poster-bg is made from --surface-3`, now.poster[0], now.poster[1]);
       const key = ["--bg", "--surface-1", "--ink-1"].map((t) => want[t]).join("|");
       ok(`${what} looks like ${seen.get(key)}`, !seen.has(key));
       seen.set(key, what);
-      // the menu shows the choice
-      const items = await readMenu();
-      eq(`${what}: the menu's checked items`, items.filter((i) => i.checked).map((i) => `${i.action}:${i.arg}`).join(), `pick-look:${id},pick-mode:${mode}`);
-      eq(`${what}: kept (${id}, ${modes.length > 1 ? mode : "forced"})`, [await storedLook(), modes.length > 1 ? await storedMode() : mode].join(), `${id},${mode}`);
-      // and a reload brings it back
-      await page.reload({ waitUntil: "load" });
-      await pageReady();
-      await check("after a reload");
-      // the History tab (its charts and bars are drawn from tokens only) under the same look
-      const home = await page.evaluate(() => location.hash);
-      await goTab("history");
-      eq(`${what}: History, nothing sticks out`, (await sticksOut()).join("; "), "");
-      ok(`${what}: History draws its bars`, await page.$$eval("#history-series path.hc-bar", (e) => e.length) > 0);
-      await page.evaluate((h) => { location.hash = h; }, home || "#/upnext");
-      await pageReady();
+      eq(`${what}: the skin linked`, (await skinLinks(page)).map(([i]) => i).join(), effect === undefined ? "" : id);
+      if (effect !== undefined) eq(`${id}: every rule of the skin the browser has is under its data-look`, await skinScoped(page, id), "");
+      if (effect) { await fxIs(until, id, "running"); await until(() => document.getElementById("fx-layer").childElementCount > 0); }
+      // every tab in this look: shown as a tab switch shows it, without asking the server again
+      for (const t of tabs) {
+        await page.evaluate((tab) => {
+          document.querySelectorAll(".nav-btn[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+          document.querySelectorAll(".tab-pane").forEach((p) => p.classList.toggle("active", p.id === tab));
+          window.scrollTo(0, 0);
+        }, t.tab);
+        const out = await sticksOut();
+        if (out.length) wrong.push(`${what}, ${t.id}: ${out.join("; ")}`);
+        if (effect !== undefined && ["watchlist", "upnext"].includes(t.id)) {
+          const r = await posterHits(page);
+          eq(`${what}, ${t.id}: neither the effect's layer nor anything in it is ever hit`, [r.pe, r.kidsPe || "none"].join(), "none,none");
+          ok(`${what}, ${t.id}: posters hit-tested (${r.hits})`, r.hits > 0);
+          eq(`${what}, ${t.id}: the effect above a poster or chip`, r.bad.join("; "), "");
+        }
+        if (t.id === "history") {
+          const bars = await page.$$eval("#history-series path.hc-bar", (els) => els.map((e) => getComputedStyle(e).fill));
+          ok(`${what}: History draws its bars in a colour (${bars[0]})`, bars.length > 0 && bars.every((c) => c !== "none" && !/^rgba\(.*, 0\)$/.test(c)));
+        }
+      }
     }
   }
-  await page.removeScriptToEvaluateOnNewDocument(identifier);
-  ok(`${before === problems.length ? "no" : "new"} page or console errors`, problems.length === before);
+  eq("sticks out sideways", wrong.join(" | "), "");
   eq("every combination looked different", seen.size, THEMES.reduce((n, [, modes]) => n + modes.length, 0));
-  // leave the page as the next step expects it: nothing picked
-  await page.evaluate(() => localStorage.clear());
-  await page.reload({ waitUntil: "load" });
-  await pageReady();
+  eq("page or console errors", problems.slice(before).join("; "), "");
+  await putOn(page, "", "");
 };
 
 // ---- skins and effects (docs/themes.md, "Skins" and "Effects"): every theme of SKINS (lib.mjs), within the engine's limits ----
@@ -138,6 +139,10 @@ const posterHits = (page) => page.evaluate(() => {
   return out;
 });
 
+// One skin with an effect stands for all in the steps below: the engine's limits are tested with every real effect in
+// logic/themes.test.mjs, and every skin's effect runs in the `looks` runs.
+const FX_SKIN = "synthwave";
+
 export const steps = [
   ["the page loads: brand, header actions, a tab per panel; not a secure context", async ({ base, eq, ok, outDir, page, pageReady, panelOrder, path, tabsOf }) => {
     await page.goto(base + "/", { waitUntil: "load" });
@@ -151,7 +156,7 @@ export const steps = [
     // the run opens the app by a non-local name (lib.mjs BROWSER_HOST), as people do: no secure context, so no Clipboard API
     eq("not a secure context, no Clipboard API", await page.evaluate(() => [window.isSecureContext, "clipboard" in navigator].join()), "false,false");
     await page.screenshot({ path: path.join(outDir, "dashboard.png") });
-  }, { fatal: true }],
+  }, { variants: ["demo", "token", "looks", "looks-phone"], fatal: true }],
 
   ["favicon, manifest and the app icons are served", async ({ eq, ok, page }) => {
     const got = await page.evaluate(async () => {
@@ -176,9 +181,9 @@ export const steps = [
     await page.setViewport(DESKTOP);
     await pageReady();
     eq("tabs", await visitTabs({ page, ...ctx }), "");
-  }],
+  }, { variants: ["demo", "token"] }],
 
-  ["desktop tab strip: at 1024 to 1920 px every tab is fully inside the strip, unscrolled; full labels only when they fit (every theme)", async ({ THEMES, eq, layoutSettled, ok, page, pageReady, pickLook, sleep }) => {
+  ["desktop tab strip: at 1024 to 1920 px every tab is fully inside the strip, unscrolled; full labels only when they fit (every theme)", async ({ THEMES, eq, frames, layoutSettled, ok, page, pageReady }) => {
     const measure = () => page.evaluate(() => {
       const bar = document.getElementById("tabs").getBoundingClientRect();
       const out = [...document.querySelectorAll(".nav-btn")].filter((b) => b.offsetParent).map((b) => { const r = b.getBoundingClientRect(); return { id: b.id, out: r.left < bar.left - 0.5 || r.right > bar.right + 0.5 }; });
@@ -186,30 +191,30 @@ export const steps = [
       const full = document.querySelector(".nav-full");
       return { bad, shown: out.length, scrolled: document.getElementById("tabs").scrollLeft, compact: document.getElementById("tabs").classList.contains("tabs-compact"), icons: document.getElementById("tabs").classList.contains("tabs-icons"), scrollable: document.getElementById("tabs").classList.contains("tabs-scroll"), fullShown: getComputedStyle(full).display !== "none" };
     });
-    for (const look of ["", ...THEMES.map(([id]) => id).filter((id) => id !== "default")]) {
-      await pickLook(look);
-      const seen = [];
-      for (const width of [1024, 1180, 1280, 1366, 1440, 1920]) {
-        await page.setViewport({ width, height: 900 });
-        await pageReady();
-        await layoutSettled();
-        await sleep(250);
+    const seen = {};
+    for (const width of [1024, 1180, 1280, 1366, 1440, 1920]) {
+      await page.setViewport({ width, height: 900 });
+      await pageReady();
+      await layoutSettled();
+      for (const [look] of THEMES) {
+        await putOn(page, look, "");
+        await frames(3); // (the strip is measured again in the frame after a theme change, js/tabs.js)
         const m = await measure();
-        seen.push(`${width}:${m.icons ? "icons" : m.compact ? "short" : "full"}${m.scrollable ? "+scroll" : ""}`);
-        eq(`${look || "default"} at ${width}: tabs outside the strip`, m.bad.join(), "");
-        eq(`${look || "default"} at ${width}: strip scrolled`, m.scrolled, 0);
-        eq(`${look || "default"} at ${width}: strip made scrollable`, m.scrollable, false);
-        eq(`${look || "default"} at ${width}: all tabs shown`, m.shown, 12);
-        ok(`${look || "default"} at ${width}: labels match the class`, m.fullShown === !m.compact);
+        (seen[look] ??= []).push(`${width}:${m.icons ? "icons" : m.compact ? "short" : "full"}${m.scrollable ? "+scroll" : ""}`);
+        eq(`${look} at ${width}: tabs outside the strip`, m.bad.join(), "");
+        eq(`${look} at ${width}: strip scrolled`, m.scrolled, 0);
+        eq(`${look} at ${width}: strip made scrollable`, m.scrollable, false);
+        eq(`${look} at ${width}: all tabs shown`, m.shown, 12);
+        ok(`${look} at ${width}: labels match the class`, m.fullShown === !m.compact);
         if (width === 1920) ok("the full labels show at 1920", m.fullShown && !m.compact);
       }
-      console.log(`  tab labels (${look || "default"}): ${seen.join(" ")}`);
     }
-    await pickLook("");
+    for (const [look, at] of Object.entries(seen)) console.log(`  tab labels (${look}): ${at.join(" ")}`);
+    await putOn(page, "", "");
     await page.setViewport({ width: 1440, height: 1000 });
-  }],
+  }, { variants: ["looks"] }],
 
-  ["phone (390 px): every tab opens from the bottom bar or More sheet, nothing sticks out sideways", async ({ click, eq, layoutSettled, ok, page, phone, problems, sleep, sticksOut, tabsOf, until }) => {
+  ["phone (390 px): every tab opens from the bottom bar or More sheet, nothing sticks out sideways", async ({ click, eq, ok, page, phone, problems, settled, sticksOut, tabsOf, until }) => {
     await phone(async () => {
       ok("the More button of the bottom bar is shown", await page.$eval("#nav-more", (e) => e.getBoundingClientRect().width > 0));
       const wrong = [];
@@ -224,8 +229,7 @@ export const steps = [
           await click(`#more-list [data-more-tab="${t.tab}"]`);
         }
         await until((r) => document.querySelector(`.nav-btn.active[data-route="${r}"]`) && location.hash === `#/${r}`, t.route);
-        await layoutSettled();
-        await sleep(300);
+        await settled();
         const out = await sticksOut();
         if (out.length) wrong.push(`${t.id}: sticks out: ${out.join("; ")}`);
         if (problems.length > before) wrong.push(`${t.id}: ${problems.slice(before).join("; ")}`);
@@ -353,40 +357,15 @@ export const steps = [
     }
   }, { chromiumOnly: "page.emulateMediaFeatures is CDP only" }],
 
-  ["themes at 1440 px: every theme in each of its modes re-colours the page, shows in the menu and survives a reload", async ({ DESKTOP, page, pageReady, ...ctx }) => {
-    await page.setViewport(DESKTOP);
-    await pageReady();
-    await checkLooks({ page, pageReady, ...ctx });
-  }],
+  ["themes at 1440 px: every theme in each of its modes re-colours the page; nothing on any tab sticks out; a skin is scoped, its effect is never above a poster", async (ctx) => {
+    await ctx.page.setViewport(ctx.DESKTOP);
+    await ctx.pageReady();
+    await sweepLooks(ctx);
+  }, { variants: ["looks"] }],
 
-  ["themes at 390 px: every theme in each of its modes, nothing sticks out sideways", async ({ page, phone, ...ctx }) => {
-    await phone(async () => { await checkLooks({ page, ...ctx }); });
-  }],
-
-  ["themes: the old penguwatch.theme key (light or dark, from the header button before themes) becomes the mode, once", async ({ LOOK_KEY, MODE_KEY, OLD_THEME_KEY, eq, page, pageReady, stored, themeNow }) => {
-    const seed = async (old, mode) => {
-      await page.evaluate(([o, m, keys]) => { localStorage.clear(); if (o) localStorage.setItem(keys.old, o); if (m) localStorage.setItem(keys.mode, m); }, [old, mode, { old: OLD_THEME_KEY, mode: MODE_KEY }]);
-      await page.reload({ waitUntil: "load" });
-      await pageReady();
-    };
-    const state = async () => (await Promise.all([OLD_THEME_KEY, MODE_KEY, LOOK_KEY].map(stored))).join();
-    for (const old of ["light", "dark"]) {
-      await seed(old, "");
-      eq(`old "${old}": the mode shows`, await page.evaluate(() => document.documentElement.dataset.theme), old);
-      eq(`old "${old}": mode kept in the new key, the theme not set, the old key gone`, await state(), `,${old},`);
-      eq("the theme is the server's default", await page.evaluate(() => document.documentElement.dataset.look), await page.evaluate(() => document.documentElement.dataset.lookDefault));
-      await page.reload({ waitUntil: "load" });
-      await pageReady();
-      eq("and a reload does not need the old key", [await themeNow(), await state()].join("|"), `${old}|,${old},`);
-    }
-    await seed("blue", "");
-    eq("an old value that is not light or dark is dropped", [await state(), await page.evaluate(() => document.documentElement.dataset.theme ?? null)].join("|"), ",,|");
-    await seed("light", "dark");
-    eq("a mode already picked in the new key wins; the old key goes", [await state(), await page.evaluate(() => document.documentElement.dataset.theme)].join("|"), ",dark,|dark");
-    await page.evaluate(() => localStorage.clear());
-    await page.reload({ waitUntil: "load" });
-    await pageReady();
-  }],
+  ["themes at 390 px: the same on a phone", async (ctx) => {
+    await ctx.phone(async () => { await sweepLooks(ctx); });
+  }, { variants: ["looks-phone"] }],
 
   ["themes: the sign-in page follows the browser's light/dark pick (and the old key), not the theme", async ({ base, browser, eq, ok }) => {
     const context = await browser.createBrowserContext();
@@ -446,44 +425,8 @@ export const steps = [
     }
   }, { variants: ["themed"] }],
 
-  ["display.theme: the old light/dark key keeps the server's default theme", async ({ eq, page, pageReady, stored }) => {
-    await page.evaluate(() => { localStorage.clear(); localStorage.setItem("penguwatch.theme", "light"); });
-    await page.reload({ waitUntil: "load" });
-    await pageReady();
-    eq("Nord in light", await page.evaluate(() => [document.documentElement.dataset.look, document.documentElement.dataset.theme].join()), "nord,light");
-    eq("mode kept, theme unset, old key gone", [await stored("penguwatch.look"), await stored("penguwatch.mode"), await stored("penguwatch.theme")].join("|"), "|light|");
-    await page.evaluate(() => localStorage.clear());
-    await page.reload({ waitUntil: "load" });
-    await pageReady();
-  }, { variants: ["themed"] }],
-
-  ["skins: picking a skinned theme links its skin.css (every rule scoped) and starts its effect behind the page; picking another unlinks the skin and stops the effect", async ({ SKINS, eq, fxNow, ok, page, pickLook, sleep, until }) => {
-    eq("no effect with the standard theme", (await fxNow()).fx, "");
-    for (const [id, { effect }] of SKINS) {
-      await pickLook(id);
-      const links = await skinLinks(page);
-      eq(`${id}: one skin linked`, links.map(([i]) => i).join(), id);
-      ok(`${id}: the skin is ours (${links[0][1]})`, new RegExp(`^/static/v/[\\w-]+/themes/${id}/skin\\.css$`).test(links[0][1]));
-      eq(`${id}: every rule of the skin the browser has is under its data-look`, await skinScoped(page, id), "");
-      if (!effect) continue;
-      await fxIs(until, id, "running");
-      const first = await fxNow();
-      await sleep(1500);
-      const later = await fxNow();
-      ok(`${id}: the effect draws (${first.frames} then ${later.frames} frames)`, later.frames > first.frames && later.kids > 0);
-      ok(`${id}: at most 12 frames a second (${later.fps})`, later.fps > 0 && later.fps <= 12 && later.frames - first.frames <= 12 * 1.5 + 2);
-      await pickLook("nord");
-      await fxIs(until, "", "");
-      const after = await fxNow();
-      eq(`${id} -> nord: the skin is gone, the layer is empty`, [(await skinLinks(page)).length, after.kids].join(), "0,0");
-      await sleep(800);
-      eq(`${id} -> nord: no frame after the stop`, (await fxNow()).frames, after.frames);
-    }
-    await pickLook("");
-  }, { variants: ["demo"] }],
-
-  ["skins: the effect never starts while the system asks for reduced motion, starts when it stops asking, and stops when it asks again", async ({ SKINS, eq, fxNow, ok, page, pageReady, pickLook, sleep, until }) => {
-    for (const [id] of SKINS.filter(([, o]) => o.effect)) {
+  ["skins: the effect never starts while the system asks for reduced motion, starts when it stops asking, and stops when it asks again", async ({ eq, fxNow, ok, page, pageReady, pickLook, sleep, until }) => {
+    for (const id of [FX_SKIN]) {
       await pickLook(id);
       await page.emulateMediaFeatures([{ name: "prefers-reduced-motion", value: "reduce" }]);
       await page.reload({ waitUntil: "load" });
@@ -508,56 +451,11 @@ export const steps = [
     }
   }, { variants: ["demo"], chromiumOnly: "page.emulateMediaFeatures is CDP only" }],
 
-  ["skins: the effect is paused while the tab is hidden and resumes when it is shown", async ({ SKINS, eq, fxNow, ok, page, pickLook, sleep, until }) => {
-    for (const [id] of SKINS.filter(([, o]) => o.effect)) {
-      await pickLook(id);
-      await fxIs(until, id, "running");
-      await sleep(600);
-      await page.evaluate(() => {
-        Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
-        document.dispatchEvent(new Event("visibilitychange"));
-      });
-      await fxIs(until, id, "paused");
-      const paused = await fxNow();
-      await sleep(1500);
-      eq(`${id}: no frame while hidden`, (await fxNow()).frames, paused.frames);
-      await page.evaluate(() => { delete document.hidden; document.dispatchEvent(new Event("visibilitychange")); });
-      await fxIs(until, id, "running");
-      await sleep(1500);
-      ok(`${id}: drawing again once shown`, (await fxNow()).frames > paused.frames);
-      await pickLook("");
-    }
-  }, { variants: ["demo"] }],
-
-  ["skins: an effect whose frames run long is slowed down, then stopped (the frame budget)", async ({ SKINS, eq, fxNow, ok, page, pageReady, pickLook, until }) => {
-    for (const [id] of SKINS.filter(([, o]) => o.effect)) {
-      await pickLook(id);
-      await fxIs(until, id, "running");
-      const start = (await fxNow()).fps;
-      // every clearRect now takes 9 ms: an effect clears its canvas each frame, so each frame is over the 4 ms budget
-      await page.evaluate(() => {
-        const clear = CanvasRenderingContext2D.prototype.clearRect;
-        CanvasRenderingContext2D.prototype.clearRect = function (...a) { const t = performance.now() + 9; while (performance.now() < t); return clear.apply(this, a); };
-      });
-      await page.waitForFunction((f) => Number(document.getElementById("fx-layer").dataset.fps) < f, { timeout: 15000 }, start);
-      await page.waitForFunction(() => document.getElementById("fx-layer").dataset.state === "over-budget", { timeout: 30000 });
-      const stopped = await fxNow();
-      eq(`${id}: given up, the layer emptied`, [stopped.fx, stopped.kids].join(), ",0");
-      await page.evaluate(() => new Promise((r) => setTimeout(r, 1200)));
-      eq(`${id}: no frame after giving up`, (await fxNow()).frames, stopped.frames);
-      await page.reload({ waitUntil: "load" });
-      await pageReady();
-      await fxIs(until, id, "running");
-      ok(`${id}: a new page starts it again at its own rate`, (await fxNow()).fps === start);
-      await pickLook("");
-    }
-  }, { variants: ["demo"] }],
-
-  ["skins: the menu's Animation item turns the effect off and on, kept in this browser and across a reload", async ({ FX_KEY, SKINS, eq, fxNow, page, pageReady, pickInMenu, pickLook, stored, until }) => {
+  ["skins: the menu's Animation item turns the effect off and on, kept in this browser and across a reload", async ({ FX_KEY, eq, fxNow, page, pageReady, pickInMenu, pickLook, stored, until }) => {
     const animation = () => page.evaluate(() => { const b = document.querySelector("#theme-menu [data-action=toggle-effects]"); return b ? `${b.getAttribute("role")}|${b.getAttribute("aria-checked")}|${b.textContent.trim()}|${b.nextElementSibling?.textContent ?? ""}` : ""; });
     const openRead = async () => { await page.click("#btn-theme"); await until(() => !document.getElementById("theme-menu").hidden); const got = await animation(); await page.keyboard.press("Escape"); await until(() => document.getElementById("theme-menu").hidden); return got; };
     eq("with the standard theme the item is there, on, and says the theme has none", await openRead(), "menuitemcheckbox|true|Animation: on|PenguWatch has no animation.");
-    for (const [id] of SKINS.filter(([, o]) => o.effect)) {
+    for (const id of [FX_SKIN]) {
       await pickLook(id);
       await fxIs(until, id, "running");
       await pickInMenu("toggle-effects", "off");
@@ -576,65 +474,10 @@ export const steps = [
     await pickLook("");
   }, { variants: ["demo"] }],
 
-  ["skins: no part of an effect is ever above a poster or a chip over one (hit-tested at their centres, layer made hittable), and the layer is never hit (pointer-events: none), at 1440 and 390 px", async ({ SKINS, eq, fxNow, goTab, ok, page, phone, pickLook, sleep, until, waitSome }) => {
-    const check = async (id, width) => {
-      for (const route of ["library", "upnext"]) {
-        await goTab(route);
-        await waitSome(".tab-pane.active :is(.poster, .poster-fallback)");
-        await sleep(400);
-        const r = await posterHits(page);
-        eq(`${id} at ${width}, ${route}: the layer is never hit`, r.pe, "none");
-        ok(`${id} at ${width}, ${route}: nor is anything in it (${r.kidsPe})`, r.kidsPe === "" || r.kidsPe === "none");
-        ok(`${id} at ${width}, ${route}: posters hit-tested (${r.hits})`, r.hits > 0);
-        eq(`${id} at ${width}, ${route}: the effect above a poster or chip`, r.bad.join("; "), "");
-      }
-    };
-    for (const [id, { effect }] of SKINS) {
-      await pickLook(id);
-      if (effect) await fxIs(until, id, "running");
-      ok(`${id}: the effect draws in its layer`, !effect || (await fxNow()).kids > 0);
-      await check(id, 1440);
-      await phone(async () => {
-        if (effect) await fxIs(until, id, "running");
-        await check(id, 390);
-      });
-    }
-    await pickLook("");
-  }, { variants: ["demo"] }],
-
-  ["skins: every tab at 1440 and 390 px with each skin opens without errors and nothing sticks out sideways", async ({ DESKTOP, SKINS, click, eq, layoutSettled, page, pageReady, phone, pickLook, problems, sleep, sticksOut, tabsOf, until, ...ctx }) => {
-    for (const [id] of SKINS) {
-      await page.setViewport(DESKTOP);
-      await pageReady();
-      await pickLook(id);
-      eq(`${id} at 1440: tabs`, await visitTabs({ page, problems, sleep, sticksOut, tabsOf, ...ctx }), "");
-      await phone(async () => {
-        const wrong = [];
-        for (const t of await tabsOf()) {
-          const before = problems.length;
-          if (await page.$eval(`#tab-${t.id}`, (b) => "bar" in b.dataset)) await click(`#tab-${t.id}`);
-          else {
-            await click("#nav-more");
-            await until(() => !document.getElementById("more-sheet").hidden);
-            await click(`#more-list [data-more-tab="${t.tab}"]`);
-          }
-          await until((r) => document.querySelector(`.nav-btn.active[data-route="${r}"]`), t.route);
-          await layoutSettled();
-          await sleep(250);
-          const out = await sticksOut();
-          if (out.length) wrong.push(`${t.id}: sticks out: ${out.join("; ")}`);
-          if (problems.length > before) wrong.push(`${t.id}: ${problems.slice(before).join("; ")}`);
-        }
-        eq(`${id} at 390: tabs`, wrong.join(" | "), "");
-      });
-    }
-    await pickLook("");
-  }, { variants: ["demo"] }],
-
   // the "themed" run: config.yaml display.effects: false (tests/test_ui_smoke.py)
-  ["display.effects off: a browser with no choice of its own runs no effect, and its own choice in the menu wins", async ({ FX_KEY, SKINS, eq, fxNow, page, pageReady, pickInMenu, pickLook, sleep, stored, until }) => {
+  ["display.effects off: a browser with no choice of its own runs no effect, and its own choice in the menu wins", async ({ FX_KEY, eq, fxNow, page, pageReady, pickInMenu, pickLook, sleep, stored, until }) => {
     eq("the server's choice is on <html>", await page.evaluate(() => document.documentElement.dataset.effectsDefault), "off");
-    for (const [id] of SKINS.filter(([, o]) => o.effect)) {
+    for (const id of [FX_SKIN]) {
       await page.evaluate((k) => localStorage.removeItem(k), FX_KEY); // the last skin's loop ended with its own "off"
       await pickLook(id);
       await sleep(1000);

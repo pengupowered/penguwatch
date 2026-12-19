@@ -48,7 +48,7 @@ export const steps = [
     await until(() => document.querySelectorAll(".show-card").length === 1);
     eq("the search finds the one title", await page.$eval(".show-card .show-title", (e) => e.textContent.includes("The Quiet Harbor")), true);
   }],
-  ["the search box finds a title by its initials (tqh: The Quiet Harbor), whole initials only (tq finds nothing), at 1440 and 390 px", async ({ click, eq, layoutSettled, libraryIdle, page, phone, setSearch, sleep, until }) => {
+  ["the search box finds a title by its initials (tqh: The Quiet Harbor), whole initials only (tq finds nothing), at 1440 and 390 px", async ({ settled, click, eq, layoutSettled, libraryIdle, page, phone, setSearch, until }) => {
     const searchFor = async (text) => {
       await setSearch("");
       await click('.status-filters [data-status=""]');
@@ -67,13 +67,13 @@ export const steps = [
     await check("1440 px");
     await phone(async () => {
       await layoutSettled();
-      await sleep(200);
+      await settled();
       await check("390 px");
     });
     await setSearch("");
     await until(() => document.querySelectorAll(".show-card").length > 1);
   }],
-  ["Library cards: the service chip on the poster shows its whole name beside three rating badges, at 1440 and 1280 px (default and video-store)", async ({ DESKTOP, click, eq, layoutSettled, ok, page, pageReady, pickLook, setSearch, sleep, until, waitSome }) => {
+  ["Library cards: the service chip on the poster shows its whole name beside three rating badges, at 1440 and 1280 px (default and video-store)", async ({ settled, DESKTOP, click, eq, layoutSettled, ok, page, pageReady, pickLook, setSearch, until, waitSome }) => {
     // every title of the demo, not just one: no search, the All tab
     await setSearch("");
     await click('.status-filters [data-status=""]');
@@ -90,7 +90,7 @@ export const steps = [
         await page.setViewport({ width, height: 1000 });
         await pageReady();
         await layoutSettled();
-        await sleep(200);
+        await settled();
         const cards = await measure();
         const what = `${look || "default"} at ${width}`;
         ok(`${what}: some card has three rating badges (${Math.max(...cards.map((c) => c.badges))} at most, ${cards.length} cards)`, cards.some((c) => c.badges >= 3));
@@ -104,7 +104,7 @@ export const steps = [
     await until(() => document.querySelector('.status-filters .filter-tab.active')?.dataset.status === "watching");
   }],
 
-  ["titles not out yet: a Not out yet badge (with the date when known), muted ratings, a MAL label where the IMDb column holds MAL, and the IMDb sort puts them after the released titles (1440 and 390 px)", async ({ click, eq, layoutSettled, ok, page, phone, setSearch, sleep, until, waitSome }) => {
+  ["titles not out yet: a Not out yet badge (with the date when known), muted ratings, a MAL label where the IMDb column holds MAL, and the IMDb sort puts them after the released titles (1440 and 390 px)", async ({ settled, click, eq, layoutSettled, ok, page, phone, setSearch, until, waitSome }) => {
     const setUp = async () => { // every title, by IMDb (the phone emulation reloads the page: do it again there)
       await setSearch("");
       await click('.status-filters [data-status=""]');
@@ -112,7 +112,7 @@ export const steps = [
       const sorted = page.waitForResponse((r) => r.url().includes("sort_by=imdb") && r.ok());
       await page.select("#sort-by-select", "imdb");
       await sorted;
-      await sleep(300); // the cards are redrawn from the answer
+      await settled(); // the cards are redrawn from the answer
       await until(() => document.querySelector(".show-card .badge.not-out"));
     };
     await setUp();
@@ -141,7 +141,7 @@ export const steps = [
     await phone(async () => {
       await setUp();
       await layoutSettled();
-      await sleep(200);
+      await settled();
       await check("390 px");
     });
     await page.select("#sort-by-select", "priority");

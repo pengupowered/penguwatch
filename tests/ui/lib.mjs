@@ -1,11 +1,12 @@
-// The shared half of the browser smoke test: the browser, the page, and every helper a step uses. Defined once, here.
+// The shared half of the browser smoke test: every helper a step uses that knows PenguWatch's pages, on top of those that do
+// not (the browser, the waits, the checks: kit/browser.mjs). Defined once.
 // smoke.mjs (the runner) calls createContext() and hands the result to each step as its only argument; the step files
 // in steps/ destructure what they need from it. A step file never declares a helper of its own at the top level (the
-// guard in guards.mjs fails the run if two files do, or if one shadows a name exported here): a helper two files need
+// guard in kit/guards.mjs fails the run if two files do, or if one shadows a name of this file or the kit): a helper two files need
 // belongs in this file.
-import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
+import { openBrowser } from "./kit/browser.mjs";
 
 export const PHONE = { width: 390, height: 844, isMobile: true, hasTouch: true };
 export const DESKTOP = { width: 1440, height: 1000 };
@@ -46,107 +47,15 @@ const KNOWN_OVERFLOWS = [];
 const knownResponse = (status, url) => KNOWN_RESPONSES.some(([s, re]) => s === status && re.test(url));
 
 export async function createContext({ base, outDir, variant }) {
-  const require = createRequire(path.join(process.env.PGBROWSER, "package.json"));
-  const puppeteer = require("puppeteer-core");
-  fs.mkdirSync(outDir, { recursive: true });
-  const firefox = process.env.PENGUWATCH_BROWSER === "firefox";
-  const executablePath = firefox ? process.env.FIREFOX_EXECUTABLE_PATH : process.env.PUPPETEER_EXECUTABLE_PATH;
-  if (!executablePath) {
-    console.error(`${firefox ? "FIREFOX_EXECUTABLE_PATH" : "PUPPETEER_EXECUTABLE_PATH"} is not set: point it at the browser's executable (scripts/test-ui.sh does this in the container).`);
-    process.exit(2);
-  }
   // PENGUWATCH_BROWSER=firefox: Firefox over WebDriver BiDi (see docs/development.md); the default is Chromium over CDP.
-  const args = (process.env.PENGUWATCH_BROWSER_ARGS ?? "").split(/\s+/).filter(Boolean);
-  const browser = firefox
-    ? await puppeteer.launch({ browser: "firefox", protocol: "webDriverBiDi", executablePath, headless: true,
-      // network.dns.localDomains: these names resolve to the loopback address (the container has no network and no DNS)
-      extraPrefsFirefox: { "network.dns.localDomains": BROWSER_HOST } })
-    : await puppeteer.launch({ executablePath, args: [...args, `--host-resolver-rules=MAP ${BROWSER_HOST} 127.0.0.1`], headless: true });
-  const page = await browser.newPage();
-  await page.setViewport(DESKTOP);
-  await page.evaluateOnNewDocument(() => {
-    // The page is not a secure context (BROWSER_HOST), so it has no navigator.clipboard, as for a person on the LAN: it
-    // copies through a hidden textarea and execCommand("copy"). window.__clip() is what that last copied, taken from the
-    // copy event (the system clipboard of a headless browser cannot be read).
-    let clip = "";
-    document.addEventListener("copy", () => {
-      const box = [...document.querySelectorAll("textarea")].find((t) => t.selectionStart !== t.selectionEnd);
-      clip = box ? box.value.slice(box.selectionStart, box.selectionEnd) : String(getSelection());
-    }, true);
-    window.__clip = () => clip;
-    window.__csp = [];
-    document.addEventListener("securitypolicyviolation", (e) => window.__csp.push(`${e.violatedDirective} ${e.blockedURI}`));
-  });
-  const problems = [];
-  const dialogs = [];
-  // A step that ends the page's sign-in on purpose (expectRefusals(true)) expects 401s until it says otherwise.
-  let refusalsExpected = false;
-  const expectRefusals = (on) => { refusalsExpected = on; };
-  // A step that makes the server answer a status on purpose says which until it says none.
-  let statusExpected = [];
-  const expectStatus = (...codes) => { statusExpected = codes; };
-  const refusal = (text) => (refusalsExpected && /status of 401/.test(text)) || statusExpected.some((c) => text.includes(`status of ${c}`));
-  // Firefox reports, as errors the page did not make: a module import that a reload cancelled mid-load (a module that is
-  // really missing is an HTTP 404 as well, which is still a problem), and a fetch a reload cancelled: the page's .catch logs
-  // the error, which Firefox's console gives as "undefined" (a request that really failed is a requestfailed or an HTTP
-  // status, still a problem).
-  const FIREFOX_NOISE = [/error loading dynamically imported module/, /^undefined$/];
-  const noise = (text) => firefox && FIREFOX_NOISE.some((re) => re.test(text));
-  page.on("pageerror", (e) => { if (!noise(e.message)) problems.push(`pageerror: ${e.message}`); });
-  page.on("console", async (m) => {
-    if (m.type() !== "error") return;
-    let text = m.text();
-    // Firefox gives an Error argument as "JSHandle@error": read its message
-    if (/^JSHandle@/.test(text)) text = (await Promise.all(m.args().map((a) => a.evaluate((v) => (v instanceof Error ? v.message : String(v))).catch(() => "")))).join(" ");
-    const status = Number(/status of (\d{3})/.exec(text)?.[1]);
-    if (status && knownResponse(status, m.location()?.url ?? "")) return;
-    if (!KNOWN_CONSOLE_ERRORS.some((re) => re.test(text)) && !refusal(text) && !noise(text)) problems.push(`console.error: ${text}`);
-  });
-  // Firefox also reports a request that a reload or navigation cancelled (NS_BINDING_ABORTED); Chromium does not here.
-  page.on("requestfailed", (r) => {
-    const why = r.failure()?.errorText;
-    if (firefox && why === "NS_BINDING_ABORTED") return;
-    problems.push(`requestfailed: ${r.url()} ${why}`);
-  });
-  page.on("response", (r) => {
-    if (r.url().startsWith(base) && r.status() >= 400 && !noise(r.url()) && !(refusalsExpected && r.status() === 401) && !statusExpected.includes(r.status()) && !knownResponse(r.status(), r.url())) problems.push(`HTTP ${r.status()}: ${r.url()}`);
-  });
-  page.on("dialog", (d) => { dialogs.push(`${d.type()}: ${d.message()}`); d.dismiss(); });
-
-  const stats = { steps: [], failed: [], assertions: 0 };
-  const report = {}; // a step may leave a note for the final output
+  const firefox = process.env.PENGUWATCH_BROWSER === "firefox";
+  const kit = await openBrowser({ base, outDir, host: BROWSER_HOST, viewport: DESKTOP, firefox, args: process.env.PENGUWATCH_BROWSER_ARGS, knownErrors: KNOWN_CONSOLE_ERRORS, knownResponse });
+  const { page, until, answered, layoutSettled, click, eq, signInWith, runStep } = kit;
 
   // ---- waiting and reading ----
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const until = (fn, ...a) => page.waitForFunction(fn, { timeout: 15000 }, ...a).catch((e) => {
-    throw new Error(`${e.message} while waiting for ${String(fn).slice(0, 160)} with ${JSON.stringify(a)}`);
-  });
-  // n animation frames: a scroll or resize event the page was sent has been delivered (they fire at the start of a frame)
-  const frames = (n = 3) => page.evaluate((k) => new Promise((r) => { const tick = (i) => (i ? requestAnimationFrame(() => tick(i - 1)) : r()); tick(k); }), n);
-  // Waits until the layout has stopped moving after a resize, a tab switch or a reload: the page's size has been the same
-  // for 8 frames in a row (at most 4 s, then the step carries on and its own checks decide).
-  const layoutSettled = () => page.evaluate(() => new Promise((r) => {
-    const sig = () => `${innerWidth}x${innerHeight} ${document.documentElement.scrollWidth}x${document.documentElement.scrollHeight}`;
-    const t0 = performance.now();
-    let last = sig();
-    let same = 0;
-    const tick = () => {
-      const now = sig();
-      same = now === last ? same + 1 : 0;
-      last = now;
-      if (same >= 8 || performance.now() - t0 > 4000) r();
-      else requestAnimationFrame(tick);
-    };
-    requestAnimationFrame(tick);
-  }));
-  const text = (sel) => page.$eval(sel, (e) => e.textContent);
-  const count = (sel) => page.$$eval(sel, (els) => els.length);
-  const shown = (sel) => page.$eval(sel, (e) => getComputedStyle(e).display !== "none");
-  const visible = (sel) => page.$eval(sel, (e) => { const r = e.getBoundingClientRect(); return getComputedStyle(e).display !== "none" && r.width > 0 && r.height > 0; });
-  // el.click() instead of a mouse click: panels are re-rendered after data loads, which can detach the target mid-click.
-  const click = (sel) => page.evaluate((s) => document.querySelector(s).click(), sel);
-  const waitText = (sel, re) => until((s, r) => new RegExp(r).test(document.querySelector(s)?.textContent ?? ""), sel, re.source);
-  const waitCount = (sel, n) => until((s, k) => document.querySelectorAll(s).length === k, sel, n);
+  // The open tab has what it asked for and has drawn it: no request is waiting, and the layout has stopped moving.
+  const settled = async () => { await answered(); await layoutSettled(); };
+  const modalOpen = (id) => page.$eval(`#${id}`, (m) => m.classList.contains("active"));
   // at least n matches (a panel's cards or rows have rendered)
   const waitSome = (sel, n = 1) => until((s, k) => document.querySelectorAll(s).length >= k, sel, n);
   // The Library list has caught up with a change of filter or search: the search box's debounce has run (data-applied is
@@ -158,9 +67,6 @@ export async function createContext({ base, outDir, variant }) {
     await page.$eval("#watchlist-search", (i, t) => { i.value = t; i.dispatchEvent(new Event("input", { bubbles: true })); }, text);
     await libraryIdle();
   };
-  const modalOpen = (id) => page.$eval(`#${id}`, (m) => m.classList.contains("active"));
-  const eq = (what, got, want) => { stats.assertions++; if (got !== want) throw new Error(`${what}: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`); };
-  const ok = (what, cond) => { stats.assertions++; if (!cond) throw new Error(what); };
 
   // Tab (and Shift+Tab) never reaches the page behind an open dialog.
   const tabStaysIn = async (modal) => {
@@ -198,7 +104,6 @@ export async function createContext({ base, outDir, variant }) {
   // ---- the page ----
   // The tabs the server found: [{ id, route, tab }] in page order, from the nav buttons (templates/index.html).
   const tabsOf = () => page.$$eval(".nav-btn[data-tab]", (els) => els.map((e) => ({ id: e.id.replace(/^tab-/, ""), route: e.dataset.route, tab: e.dataset.tab })));
-  const panelOrder = () => page.$$eval("[data-panel]", (els) => els.map((e) => e.dataset.panel));
   // The page is up: the tabs are mounted (one is active) and the header's library status has answered.
   const pageReady = () => until(() => document.querySelector(".nav-btn.active") && !/^Checking/.test(document.getElementById("library-badge-text")?.textContent ?? "Checking"));
   // Opens a tab by its route, the way a bookmark does, and waits until its pane is the active one.
@@ -224,10 +129,11 @@ export async function createContext({ base, outDir, variant }) {
     const knownRight = Math.max(w, ...[...document.querySelectorAll(known.join(","))].map((e) => e.getBoundingClientRect().right));
     if (document.documentElement.scrollWidth > knownRight + 1) out.push(`page scrollWidth ${document.documentElement.scrollWidth} > ${w}`);
     document.querySelectorAll(".tab-pane.active *, .topbar *").forEach((e) => {
+      const r = e.getBoundingClientRect(); // (first: it clears nearly every element, and reading styles is what takes time)
+      if (!r.width || (r.right <= w + 1 && r.left >= -1)) return;
       if (e.closest(`[hidden], .menu, canvas, .skip, .sr-only, ${known.join(",")}`)) return;
       for (let a = e.parentElement; a && a !== document.body; a = a.parentElement) if (/auto|scroll/.test(getComputedStyle(a).overflowX)) return;
-      const r = e.getBoundingClientRect();
-      if (r.width && (r.right > w + 1 || r.left < -1) && getComputedStyle(e).position !== "fixed") out.push(`${e.tagName.toLowerCase()}.${String(e.className.baseVal ?? e.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)}`);
+      if (getComputedStyle(e).position !== "fixed") out.push(`${e.tagName.toLowerCase()}.${String(e.className.baseVal ?? e.className).split(" ")[0]} ${Math.round(r.left)}..${Math.round(r.right)}`);
     });
     return out.slice(0, 6);
   }, KNOWN_OVERFLOWS.map(([selector]) => selector));
@@ -283,21 +189,8 @@ export async function createContext({ base, outDir, variant }) {
     return items;
   };
 
-  // ---- screenshots ----
-  const shot = (name, opts = {}) => page.screenshot({ path: path.join(outDir, `ps-${name}.png`), ...opts }); // the extra set (PENGUWATCH_SMOKE_SHOTS=1)
-  const snap = (file, opts = {}) => page.screenshot({ path: path.join(outDir, file), ...opts }); // a named file in outDir
-
   // ---- the access token's sign-in page (the `token` variant; PENGUWATCH_SMOKE_TOKEN is the token the app has) ----
-  // Signs `p` (this page, or a page of another browser context) in the way a person does: open the dashboard, get the
-  // sign-in page, type the token, land on the dashboard.
-  const signInWithToken = async (p = page) => {
-    await p.goto(base + "/", { waitUntil: "load" });
-    if (new URL(p.url()).pathname !== "/login") throw new Error(`expected the sign-in page, got ${p.url()}`);
-    await p.type("input[name=token]", process.env.PENGUWATCH_SMOKE_TOKEN ?? "");
-    await Promise.all([p.waitForNavigation({ waitUntil: "load" }), p.click("button[type=submit]")]);
-    if (new URL(p.url()).pathname !== "/") throw new Error(`the sign-in did not reach the dashboard: ${p.url()}`);
-    if (await p.evaluate(() => window.isSecureContext)) throw new Error("the page is a secure context: the run must open the app by BROWSER_HOST");
-  };
+  const signInWithToken = (p) => signInWith(process.env.PENGUWATCH_SMOKE_TOKEN ?? "", p);
 
   // ---- the page between step files: a known state (desktop, system theme, nothing stored, a fresh page load) ----
   async function resetPage() {
@@ -308,25 +201,12 @@ export async function createContext({ base, outDir, variant }) {
     await pageReady();
   }
 
-  // ---- a step: runs fn(ctx); a failure is recorded with a screenshot ----
-  async function step(name, fn) {
-    try {
-      await fn(ctx);
-      stats.steps.push(name);
-      return true;
-    } catch (e) {
-      stats.failed.push({ step: name, error: String(e.message ?? e) });
-      await page.screenshot({ path: path.join(outDir, stats.failed.length === 1 ? "failure.png" : `failure-${stats.failed.length}.png`) }).catch(() => {});
-      return false;
-    }
-  }
-
+  // What each step gets: the kit's helpers (text, click, until, eq, ok, ...) and these.
   const ctx = {
-    browser, firefox, page, base, outDir, variant, problems, dialogs, stats, report,
-    PHONE, DESKTOP, SHOTS, LOOK_KEY, MODE_KEY, FX_KEY, OLD_THEME_KEY, THEMES, THEME_NAMES, SKINS, BROWSER_HOST, systemTheme, fs, path, loopback,
-    sleep, frames, layoutSettled, until, libraryIdle, setSearch, text, count, shown, visible, click, waitText, waitCount, waitSome, modalOpen, eq, ok, dialogKeys, tabStaysIn,
-    noOldLabels, tabsOf, panelOrder, pageReady, goTab, phone, sticksOut, noSideScroll, themeNow, lookNow, stored, storedMode, storedLook, menuOpen, pickInMenu, pickMode, pickLook, flipMode, setTheme, tokenNow, readMenu, fxNow,
-    shot, snap, signInWithToken, expectRefusals, expectStatus, resetPage, step,
+    ...kit, firefox, base, outDir, variant, report: {}, fs, path, loopback, step: (name, fn) => runStep(name, fn, ctx),
+    PHONE, DESKTOP, SHOTS, LOOK_KEY, MODE_KEY, FX_KEY, OLD_THEME_KEY, THEMES, THEME_NAMES, SKINS, BROWSER_HOST, systemTheme,
+    settled, libraryIdle, setSearch, waitSome, modalOpen, dialogKeys, tabStaysIn, noOldLabels, tabsOf, pageReady, goTab, phone, sticksOut, noSideScroll,
+    themeNow, lookNow, stored, storedMode, storedLook, menuOpen, pickInMenu, pickMode, pickLook, flipMode, setTheme, tokenNow, readMenu, fxNow, signInWithToken, resetPage,
   };
   return ctx;
 }

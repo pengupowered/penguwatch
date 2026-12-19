@@ -1,6 +1,7 @@
 -r requirements.in
 pytest>=8.1.0
 pytest-asyncio>=0.23.6
+pytest-xdist>=3.6.1
 respx>=0.21.0
 # Tests only: the official MCP client checks that PenguWatch's own /mcp endpoint speaks the protocol (docs/mcp.md).
 # Not a runtime dependency: the server side is PenguWatch's own code (src/penguwatch/mcp/).
