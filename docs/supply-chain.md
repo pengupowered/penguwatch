@@ -31,7 +31,7 @@ graph → Export SBOM). `$DG sbom .` writes a CycloneDX SBOM locally when one is
 
 1. Edit `requirements.in`, `requirements-dev.in` or `requirements-build.in`.
 2. Lock:
-   `$DG lock .`
+   `$DG lock . --universal` (without `--universal` the locks lose the packages only Windows needs)
 3. Read the printed diff: `+ added`, `- removed`, `~ changed`, flags `NEW (unapproved)`, `age Nd`,
    `COOLDOWN`. A new package that you expect is accepted with `--approve-new` (it is then added to
    `.depguard-approved.txt`). The same diff is visible with `git diff` on `requirements*.txt`.
@@ -42,7 +42,7 @@ graph → Export SBOM). `$DG sbom .` writes a CycloneDX SBOM locally when one is
    build if either fails. `--gate-only` runs just that gate and exits. `--dry-run` runs the gate, then only prints the steps.
 
 A security fix younger than 7 days: lock with
-`$DG lock <dir> --cooldown-days 0 --reason "GHSA-xxxx fixed in 1.2.3, released yesterday"`.
+`$DG lock <dir> --universal --cooldown-days 0 --reason "GHSA-xxxx fixed in 1.2.3, released yesterday"`.
 The reason stays in the lock header and in git history.
 
 Base image: `$DG base-image .` compares the

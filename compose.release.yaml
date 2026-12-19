@@ -17,7 +17,7 @@
 # To upgrade, change the tag below to the new version and run `docker compose up -d` again.
 services:
   penguwatch:
-    image: ghcr.io/pengupowered/penguwatch:0.18.0
+    image: ghcr.io/pengupowered/penguwatch:0.18.1
     container_name: penguwatch
     restart: always
     # A memory cap, so a runaway process is stopped by its container and not by the whole host running out. The same

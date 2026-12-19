@@ -5,6 +5,17 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-19
+
+### Security
+- **OpenTelemetry 1.45.2 is now the minimum.** `opentelemetry-api` up to 1.45.1 can be made to use excessive CPU time
+  by a crafted `traceparent` value (CVE-2026-126360). The 0.18.0 image and install scripts already used 1.45.2, but
+  the Python package still accepted 1.45.1, so upgrading an existing install with pip could keep it. PenguWatch reads
+  that value only from HTTP headers, which cannot carry the line break the attack needs.
+- **Test tooling only, never part of an install:** the browser tests' ESLint is 10.17.0, which brings minimatch 11.0.12
+  (CVE-2026-118764), and cross-spawn 7.1.2 and ws 8.23.2 fix advisories published since 0.18.0 (GHSA-ghv9-86vm-4v8m,
+  GHSA-m6qr-m48x-3xhh, GHSA-w3gc-668g-rf8f, GHSA-37g9-w4hg-h9qr).
+
 ## [0.18.0] - 2026-11-28
 
 ### Added
@@ -631,7 +642,8 @@ The first public release.
 - The example `config.yaml` no longer sets `server.host` or `database.db_path`; leave them out to get the defaults
   above. The container and `docker compose` behave as before, and your existing `config.yaml` keeps working.
 
-[Unreleased]: https://github.com/pengupowered/penguwatch/compare/v0.18.0...HEAD
+[Unreleased]: https://github.com/pengupowered/penguwatch/compare/v0.18.1...HEAD
+[0.18.1]: https://github.com/pengupowered/penguwatch/compare/v0.18.0...v0.18.1
 [0.18.0]: https://github.com/pengupowered/penguwatch/compare/v0.17.0...v0.18.0
 [0.17.0]: https://github.com/pengupowered/penguwatch/compare/v0.16.0...v0.17.0
 [0.16.0]: https://github.com/pengupowered/penguwatch/compare/v0.15.2...v0.16.0
